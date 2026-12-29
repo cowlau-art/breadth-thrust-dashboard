@@ -2,5 +2,4 @@ data/
 out/
 *.csv
 *.json
-!package.json
 __pycache__/

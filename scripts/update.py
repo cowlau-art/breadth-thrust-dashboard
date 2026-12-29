@@ -2,584 +2,1070 @@
 """Breadth dashboard refresh: merge a fresh Yahoo/FRED pull into the stored datasets.
 
 usage: python3 update.py DATA_DIR PULL_JSON OUT_DIR [--check]
-PULL_JSON is the string returned by 5_yahoo_result.js (Yahoo bars + the FRED series carried in window.name).
 
-DATA_DIR holds the current dataset files (daily_full.csv, signals_full.json, sigstats_full.json,
-cta_daily.json, cta_dots.json, cta_stats.json, cta_now.json, liq.json, vixeps.json, vixrule.json).
-Writes updated copies to OUT_DIR plus report.json. History before the last stored session is never
-rewritten; the last stored session is recomputed (in case it was stored mid-day) and new sessions are
-appended. --check recomputes the last 30 stored sessions and reports how closely they match.
+PULL_JSON is the output of B_yahoo.js (breadth counts, index closes and the FRED series) after extract.py.
+DATA_DIR holds the current dataset files: daily_full.csv, signals_full.json, sigstats_full.json, cta_daily.json,
+cta_dots.json, cta_stats.json, cta_now.json, liq.json, vixeps.json, vixrule.json.
+
+Writes updated copies to OUT_DIR, plus digest.json and report.json. Daily breadth and CTA rows before the last stored
+session are never changed. The last stored session is recomputed (it may have been stored mid-day) and new sessions
+are appended. Forward returns, statistics, VIX episodes, the weekly VIX signal and the liquidity table are recalculated.
+--check recomputes the last 30 stored sessions and reports how closely they match.
 """
-import csv, json, math, os, sys, statistics as st, datetime as D
+import csv
+import datetime as dt
+import json
+import os
+import re
+import statistics as st
+import sys
 
-DATA, YJ, OUT = sys.argv[1:4]
-CHECK = '--check' in sys.argv
-os.makedirs(OUT, exist_ok=True)
-def jload(name): return json.load(open(os.path.join(DATA, name)))
-def jsave(name, obj): json.dump(obj, open(os.path.join(OUT, name), 'w'), ensure_ascii=False)
-def rnd(v, k): return None if v is None else round(v, k)
-REPORT = {'notes': []}
+from common import DOT_GAP, DOT_LEVEL, REARM_LEVEL, cta_exposure, forward_return, regime
 
-# ---------------------------------------------------------------- inputs
-COLS = None; rows = []
-with open(os.path.join(DATA, 'daily_full.csv')) as f:
-    rd = csv.reader(f); COLS = next(rd)
-    for p in rd:
-        o = {}
-        for k, v in zip(COLS, p): o[k] = v if k == 'dt' else (None if v == '' else float(v))
-        rows.append(o)
-Y = json.load(open(YJ)); F = Y['fred']
-R = [dict(zip(Y['cols'], r)) for r in Y['rows']]           # raw breadth counts, last 400 sessions
-for i, r in enumerate(R):
-    for k, arr in Y['idx'].items(): r['_' + k] = arr[i]
-ydates = [r['dt'] for r in R]
-last_dt = rows[-1]['dt']
-if last_dt not in ydates: sys.exit(f'ERROR: last stored session {last_dt} is not in the Yahoo pull ({ydates[0]}..{ydates[-1]}).')
+MIN_STOCKS = 1400
+CHECK_SESSIONS = 30
 
-# ---------------------------------------------------------------- breadth recompute over the Yahoo window
-def ema_series(xs, a, seed=0.0):
-    out, e = [], seed
-    for x in xs:
-        if x is None: out.append(None); continue
-        e = e + a * (x - e); out.append(e)
+# signal thresholds
+ZBT_LOW, ZBT_HIGH = 0.40, 0.615           # Zweig: 10-day EMA of advances / (advances + declines)
+ADT_THRUST, ADT_CAPITULATION = 0.7366, 0.1905
+UDT_THRUST, UDT_CAPITULATION = 0.7788, 0.1641
+SPT_THRUST = 0.1005
+DEEMER = 1.97
+PPO_OVERSOLD = -2.5
+VIX_SPIKE, VIX_UNWOUND = 1.13, 1.0        # weekly VIX/VIX3M
+
+SIGNAL_START = 260                        # first row with a full year of history behind it
+SIGNAL_GAP = 30                           # sessions before the same signal can fire again
+OWN_PRICE = {'XLK-OS': 'xlk', 'SMH-OS': 'smh'}   # signals that also track their own ETF's returns
+ALWAYS_DECIMAL = ('spx', 'ndx', 'sox', 'xlk', 'smh', 'vix', 'v3', 'v9')   # columns stored as 100.0, not 100
+
+
+# ---------------------------------------------------------------- files
+def load(folder, name):
+    with open(os.path.join(folder, name)) as f:
+        return json.load(f)
+
+
+def save(folder, name, obj, **options):
+    with open(os.path.join(folder, name), 'w') as f:
+        json.dump(obj, f, ensure_ascii=False, **options)
+
+
+def load_daily(folder):
+    with open(os.path.join(folder, 'daily_full.csv')) as f:
+        reader = csv.reader(f)
+        columns = next(reader)
+        rows = [{c: v if c == 'dt' else (None if v == '' else float(v)) for c, v in zip(columns, line)}
+                for line in reader]
+    return columns, rows
+
+
+def csv_cell(column, value):
+    if value is None:
+        return ''
+    if isinstance(value, float) and value.is_integer() and column not in ALWAYS_DECIMAL:
+        return str(int(value))
+    return str(value)
+
+
+def save_daily(folder, columns, rows):
+    with open(os.path.join(folder, 'daily_full.csv'), 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(columns)
+        writer.writerows([csv_cell(c, r.get(c)) for c in columns] for r in rows)
+
+
+# ---------------------------------------------------------------- daily breadth
+def rounded(value, digits):
+    return None if value is None else round(value, digits)
+
+
+def share(part, other, empty=None):
+    """part / (part + other), or `empty` when both are zero."""
+    return part / (part + other) if part + other else empty
+
+
+def percent(part, whole):
+    return 100.0 * part / whole if whole else None
+
+
+def ema(values, alpha, seed=0.0):
+    out, level = [], seed
+    for x in values:
+        if x is None:
+            out.append(None)
+            continue
+        level = level + alpha * (x - level)
+        out.append(level)
     return out
-def rana(a, d): return 1000.0 * (a - d) / (a + d) if (a + d) else 0.0
-def mcc(av, dv):
-    x = [rana(a, d) for a, d in zip(av, dv)]
-    e10 = ema_series(x, 0.10); e05 = ema_series(x, 0.05)
-    return [p - q for p, q in zip(e10, e05)]
-osc = mcc([r['a'] for r in R], [r['d'] for r in R])
-oscL = mcc([r['aL'] for r in R], [r['dL'] for r in R])
-oscS = mcc([r['aS'] for r in R], [r['dS'] for r in R])
-def ppo(arr):
-    e21 = ema_series([v for v in arr], 2/22); e34 = ema_series([v for v in arr], 2/35)
-    # seed EMAs at the first value rather than 0
-    first = next((v for v in arr if v is not None), None)
-    e21 = ema_series(arr, 2/22, first); e34 = ema_series(arr, 2/35, first)
-    return [None if (a is None or b is None or not b) else (a - b) / b * 100 for a, b in zip(e21, e34)]
-pX = ppo([r['_xlk'] for r in R]); pS = ppo([r['_smh'] for r in R])
 
-def yrow(j, prev_zbt):
-    """Derived dashboard row for Yahoo index j, given the previous session's stored zbt."""
-    r = R[j]
-    def win(k, n): return [R[t][k] for t in range(max(0, j - n + 1), j + 1)]
-    a5, d5 = sum(win('a', 5)), sum(win('d', 5)); u5, v5 = sum(win('uv', 5)), sum(win('dv', 5))
-    a10, d10 = sum(win('a', 10)), sum(win('d', 10))
-    x = r['a'] / (r['a'] + r['d']) if (r['a'] + r['d']) else 0.5
-    zbt = x if prev_zbt is None else prev_zbt + 2/11 * (x - prev_zbt)
-    hl = [100.0 * R[t]['nh'] / (R[t]['nh'] + R[t]['nl']) if (R[t]['nh'] + R[t]['nl']) else 50.0 for t in range(max(0, j - 9), j + 1)]
-    o = {'dt': r['dt'], 'spx': rnd(r['_spx'], 1), 'n': r['n'], 'zbt': zbt, 'w5': a5 / (a5 + d5) if a5 + d5 else None,
-         'wu5': u5 / (u5 + v5) if u5 + v5 else None, 'bam': a10 / d10 if d10 else None,
-         'ramo': osc[j], 'oscL': oscL[j], 'oscS': oscS[j],
-         'p50': 100.0 * r['a50'] / r['n50'] if r['n50'] else None, 'p200': 100.0 * r['a200'] / r['n200'] if r['n200'] else None,
-         'nh': r['nh'], 'nl': r['nl'], 'hli': sum(hl) / len(hl), 'upv': 100.0 * r['uv'] / (r['uv'] + r['dv']) if r['uv'] + r['dv'] else None,
-         'vix': r['_vix'], 'v3': r['_v3'], 'v9': r['_v9'], 'ewcw': r['_rsp'] / r['_spy'] if r['_rsp'] and r['_spy'] else None,
-         'ndx': r['_ndx'], 'sox': r['_sox'], 'xlk': r['_xlk'], 'smh': r['_smh'], 'pxlk': pX[j], 'psmh': pS[j]}
-    return o
-def finish(o, prev, spx_hist):
-    """Round like the stored file and add fields that need longer history."""
-    s = spx_hist
-    o['roc63'] = 100.0 * (s[-1] / s[-64] - 1) if len(s) > 63 else None
-    o['_roc63raw'] = o['roc63']
-    o['roc2'] = (o['roc63'] - prev['_roc63hist'][-21]) if o['roc63'] is not None and len(prev['_roc63hist']) >= 21 and prev['_roc63hist'][-21] is not None else None
-    o['vts'] = o['vix'] / o['v3'] if o['vix'] and o['v3'] else None
-    o['nhnl'] = o['nh'] - o['nl']
-    out = {'dt': o['dt'], 'spx': o['spx'], 'n': o['n'], 'zbt': rnd(o['zbt'], 3), 'w5': rnd(o['w5'], 3), 'wu5': rnd(o['wu5'], 3), 'bam': rnd(o['bam'], 2),
-           'ramo': round(o['ramo']), 'rasi': round(o['rasi']), 'rasiL': round(o['rasiL']), 'rasiS': round(o['rasiS']),
-           'p50': rnd(o['p50'], 0), 'p200': rnd(o['p200'], 0), 'nh': o['nh'], 'nl': o['nl'], 'hli': rnd(o['hli'], 0), 'upv': rnd(o['upv'], 1),
-           'vix': rnd(o['vix'], 2), 'v3': rnd(o['v3'], 2), 'v9': rnd(o['v9'], 2), 'ewcw': rnd(o['ewcw'], 4), 'roc63': rnd(o['roc63'], 1), 'roc2': rnd(o['roc2'], 1),
-           'ndx': rnd(o['ndx'], 1), 'sox': rnd(o['sox'], 1), 'vts': rnd(o['vts'], 4), 'nhnl': o['nhnl'], 'xlk': rnd(o['xlk'], 2), 'smh': rnd(o['smh'], 2),
-           'pxlk': rnd(o['pxlk'], 3), 'psmh': rnd(o['psmh'], 3)}
-    for k in ('p50', 'p200', 'hli'):
-        if out[k] is not None: out[k] = int(out[k])
-    return out
 
-def rebuild_from(cut_i):
-    """Rows 0..cut_i-1 stay as stored; rows from cut_i on are rebuilt from the Yahoo pull."""
-    base = rows[:cut_i]; anchor = base[-1]
-    j0 = ydates.index(rows[cut_i]['dt']) if cut_i < len(rows) else ydates.index(anchor['dt']) + 1
-    rasi, rasiL, rasiS, z = anchor['rasi'], anchor['rasiL'], anchor['rasiS'], anchor['zbt']
-    spx_hist = [r['spx'] for r in base if r['spx'] is not None]
-    rocs = [r['roc63'] for r in base]
-    new = []
-    for j in range(j0, len(R)):
-        o = yrow(j, z); z = o['zbt']
-        rasi += o['ramo']; rasiL += o['oscL']; rasiS += o['oscS']
-        o['rasi'], o['rasiL'], o['rasiS'] = rasi, rasiL, rasiS
-        spx_hist.append(R[j]['_spx'])
-        fo = finish(o, {'_roc63hist': rocs}, spx_hist); rocs.append(fo['roc63'] if o['_roc63raw'] is None else o['_roc63raw'])
-        new.append(fo)
-    return new
+def mcclellan(pulled, advances, declines):
+    """Ratio-adjusted McClellan oscillator: 10% EMA minus 5% EMA of net advances per 1,000 issues."""
+    net = [1000.0 * (r[advances] - r[declines]) / (r[advances] + r[declines]) if r[advances] + r[declines] else 0.0
+           for r in pulled]
+    return [fast - slow for fast, slow in zip(ema(net, 0.10), ema(net, 0.05))]
 
-if CHECK:
-    k = 30; cut = len(rows) - k
-    reb = rebuild_from(cut)
+
+def ppo(closes):
+    """Percentage price oscillator (21, 34), with both EMAs seeded at the first close."""
+    first = next((v for v in closes if v is not None), None)
+    fast, slow = ema(closes, 2/22, first), ema(closes, 2/35, first)
+    return [None if a is None or not b else (a - b) / b * 100 for a, b in zip(fast, slow)]
+
+
+def pulled_sessions(pull):
+    """The pull's sessions (last 400) as dicts, with index closes under _spx, _vix and so on, plus oscillators."""
+    pulled = [dict(zip(pull['cols'], row)) for row in pull['rows']]
+    for i, r in enumerate(pulled):
+        for name, closes in pull['idx'].items():
+            r['_' + name] = closes[i]
+    derived = {'ramo': mcclellan(pulled, 'a', 'd'), 'oscL': mcclellan(pulled, 'aL', 'dL'),
+               'oscS': mcclellan(pulled, 'aS', 'dS'),
+               'pxlk': ppo([r['_xlk'] for r in pulled]), 'psmh': ppo([r['_smh'] for r in pulled])}
+    for name, values in derived.items():
+        for r, value in zip(pulled, values):
+            r[name] = value
+    return pulled
+
+
+def as_int(value):
+    return None if value is None else int(round(value, 0))
+
+
+def daily_row(pulled, j, zbt, rasi, roc63, roc2):
+    """The stored row for pulled session j. The arguments after j are running values that need earlier rows."""
+    r = pulled[j]
+
+    def total(key, sessions):
+        return sum(p[key] for p in pulled[max(0, j - sessions + 1):j + 1])
+
+    advances10, declines10 = total('a', 10), total('d', 10)
+    high_shares = [100.0 * p['nh'] / (p['nh'] + p['nl']) if p['nh'] + p['nl'] else 50.0
+                   for p in pulled[max(0, j - 9):j + 1]]
+    up_volume = percent(r['uv'], r['uv'] + r['dv'])
+    vix, vix3m = r['_vix'], r['_v3']
+    return {
+        'dt': r['dt'], 'spx': rounded(r['_spx'], 1), 'n': r['n'], 'zbt': rounded(zbt, 3),
+        'w5': rounded(share(total('a', 5), total('d', 5)), 3),
+        'wu5': rounded(share(total('uv', 5), total('dv', 5)), 3),
+        'bam': rounded(advances10 / declines10 if declines10 else None, 2), 'ramo': round(r['ramo']),
+        'rasi': round(rasi['ramo']), 'rasiL': round(rasi['oscL']), 'rasiS': round(rasi['oscS']),
+        'p50': as_int(percent(r['a50'], r['n50'])), 'p200': as_int(percent(r['a200'], r['n200'])),
+        'nh': r['nh'], 'nl': r['nl'], 'hli': as_int(sum(high_shares) / len(high_shares)), 'upv': rounded(up_volume, 1),
+        'vix': rounded(vix, 2), 'v3': rounded(vix3m, 2), 'v9': rounded(r['_v9'], 2),
+        'ewcw': rounded(r['_rsp'] / r['_spy'] if r['_rsp'] and r['_spy'] else None, 4),
+        'roc63': rounded(roc63, 1), 'roc2': rounded(roc2, 1),
+        'ndx': rounded(r['_ndx'], 1), 'sox': rounded(r['_sox'], 1),
+        'vts': rounded(vix / vix3m if vix and vix3m else None, 4), 'nhnl': r['nh'] - r['nl'],
+        'xlk': rounded(r['_xlk'], 2), 'smh': rounded(r['_smh'], 2),
+        'pxlk': rounded(r['pxlk'], 3), 'psmh': rounded(r['psmh'], 3)}
+
+
+def rebuild_from(cut, rows, pulled):
+    """Rebuild rows[cut:] and any newer sessions from the pull, starting from the stored row before `cut`."""
+    base, anchor = rows[:cut], rows[cut - 1]
+    first = next(j for j, r in enumerate(pulled) if r['dt'] == rows[cut]['dt'])
+    zbt = anchor['zbt']
+    rasi = {'ramo': anchor['rasi'], 'oscL': anchor['rasiL'], 'oscS': anchor['rasiS']}
+    spx = [r['spx'] for r in base if r['spx'] is not None]
+    roc_history = [r['roc63'] for r in base]
+    rebuilt = []
+    for j in range(first, len(pulled)):
+        r = pulled[j]
+        advance_share = share(r['a'], r['d'], empty=0.5)
+        zbt = advance_share if zbt is None else zbt + 2/11 * (advance_share - zbt)
+        rasi = {key: level + r[key] for key, level in rasi.items()}
+        spx.append(r['_spx'])
+        roc63 = 100.0 * (spx[-1] / spx[-64] - 1) if len(spx) > 63 else None
+        month_ago = roc_history[-21] if len(roc_history) >= 21 else None
+        roc2 = roc63 - month_ago if roc63 is not None and month_ago is not None else None
+        rebuilt.append(daily_row(pulled, j, zbt, rasi, roc63, roc2))
+        roc_history.append(roc63)
+    return rebuilt
+
+
+def check_daily(columns, rows, pulled):
+    """Recompute the last stored sessions and measure the drift per column."""
+    cut = len(rows) - CHECK_SESSIONS
+    rebuilt = rebuild_from(cut, rows, pulled)
     diffs = {}
-    for a, b in zip(rows[cut:], reb):
-        for c in COLS[1:]:
-            x, y = a.get(c), b.get(c)
-            if x is None or y is None: continue
-            diffs.setdefault(c, []).append(abs(x - y))
-    REPORT['check'] = {c: {'mean_abs_diff': round(st.mean(v), 4), 'max_abs_diff': round(max(v), 4)} for c, v in diffs.items()}
-    REPORT['check_last'] = {'stored': {c: rows[-1][c] for c in COLS}, 'rebuilt': reb[-1]}
+    for stored, fresh in zip(rows[cut:], rebuilt):
+        for c in columns[1:]:
+            if stored.get(c) is not None and fresh.get(c) is not None:
+                diffs.setdefault(c, []).append(abs(stored[c] - fresh[c]))
+    drift = {c: {'mean_abs_diff': round(st.mean(v), 4), 'max_abs_diff': round(max(v), 4)} for c, v in diffs.items()}
+    return drift, {'stored': {c: rows[-1][c] for c in columns}, 'rebuilt': rebuilt[-1]}
 
-cut = len(rows) - 1          # recompute the last stored session, append everything after it
-new = rebuild_from(cut)
-rows = rows[:cut] + new
-REPORT['sessions_added'] = [r['dt'] for r in new[1:]]
-REPORT['last_session'] = rows[-1]['dt']
-REPORT['stocks'] = Y['stocks']; REPORT['failed_tickers'] = len(Y['failed'])
-if Y['stocks'] < 1400: REPORT['notes'].append(f"Only {Y['stocks']} stocks downloaded; breadth for new sessions is thin.")
-with open(os.path.join(OUT, 'daily_full.csv'), 'w', newline='') as f:
-    w = csv.writer(f); w.writerow(COLS)
-    for r in rows:
-        line = []
-        for c in COLS:
-            v = r.get(c)
-            if v is None: line.append('')
-            elif c == 'dt': line.append(v)
-            elif isinstance(v, float) and v.is_integer() and c not in ('spx','ndx','sox','xlk','smh','vix','v3','v9'): line.append(str(int(v)))
-            else: line.append(str(v))
-        w.writerow(line)
 
 # ---------------------------------------------------------------- signals
-N = len(rows); IDX = {r['dt']: i for i, r in enumerate(rows)}
-spx = [r['spx'] for r in rows]
-def g(i, k): return rows[i].get(k)
-def fwd(arr, i, h): return round((arr[i + h] / arr[i] - 1) * 100, 1) if i + h < len(arr) and arr[i] and arr[i + h] else None
-def ddw(arr, i, need=5):
-    if i + need >= len(arr): return None
-    w = [x for x in arr[i + 1:i + 64] if x is not None]
-    return round((min(w) / arr[i] - 1) * 100, 1) if w else None
-def cross(i, k, th, above=True):
-    a, b = g(i, k), g(i - 1, k)
-    if a is None: return False
-    return (a > th and not (b is not None and b > th)) if above else (a < th and not (b is not None and b < th))
-def spt(i): return spx[i] / spx[i - 5] - 1 if i >= 5 else None
-def hi252(i): return i >= 252 and spx[i] >= max(spx[i - 252:i])
-def nhp(i): return g(i, 'nh') / g(i, 'n') * 100 if g(i, 'nh') is not None and g(i, 'n') else None
-def nlp(i): return g(i, 'nl') / g(i, 'n') * 100 if g(i, 'nl') is not None and g(i, 'n') else None
-def zbt_c(i): return cross(i, 'zbt', 0.615) and any((g(k, 'zbt') or 1) < 0.40 for k in range(max(0, i - 10), i + 1))
-def lowry(i):
-    u, p = g(i, 'upv'), g(i - 1, 'upv')
-    if u is None: return False
-    if not (u >= 90 or (u >= 80 and p and p >= 80)): return False
-    return any(g(k, 'upv') is not None and g(k, 'upv') <= 10 for k in range(max(0, i - 20), i))
-def rasibull(i): return cross(i, 'rasi', 500) and any(g(k, 'rasi') < -500 for k in range(max(0, i - 250), i))
-def rasifail(i):
-    lo = None
-    for k in range(i, max(-1, i - 251), -1):
-        if g(k, 'rasi') < -500: lo = k; break
-    if lo is None: return False
-    pk = max(g(x, 'rasi') for x in range(lo, i + 1))
-    return 0 <= pk < 500 and g(i, 'rasi') <= pk - 150 and g(i - 1, 'rasi') > pk - 150
-def ho(i):
-    a, b = nhp(i), nlp(i)
-    return a is not None and b is not None and a >= 2.2 and b >= 2.2 and i >= 50 and spx[i] > spx[i - 50] and g(i, 'ramo') < 0 and g(i, 'nh') <= 2 * g(i, 'nl')
-def hoc(i): return ho(i) and any(ho(k) for k in range(max(0, i - 36), i))
-def vb(i):
-    def r(k): return g(k, 'vix') / g(k, 'v3') if g(k, 'vix') and g(k, 'v3') else None
-    a, b = r(i), r(i - 1)
-    return a is not None and a >= 1 and not (b is not None and b >= 1)
-def os_(key):
-    def f(i):
-        v = g(i, key)
-        if v is None or v > -2.5: return False
+def worst_drop(prices, i, need=5):
+    """Lowest close in the next 63 sessions vs. today, in percent. None until more than `need` sessions have passed."""
+    if i + need >= len(prices):
+        return None
+    window = [x for x in prices[i + 1:i + 64] if x is not None]
+    return round((min(window) / prices[i] - 1) * 100, 1) if window else None
+
+
+class SignalRules:
+    """One method per signal rule: is it on at row i?"""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.spx = [r['spx'] for r in rows]
+        # code: (rule, detail text)
+        self.table = {
+            'ZBT': (self.zweig, lambda i: f"EMA {self.get(i, 'zbt'):.3f}"),
+            'WBT-ADT': (lambda i: self.crosses_above(i, 'w5', ADT_THRUST), self.adt_text),
+            'WBT-UDT': (lambda i: self.crosses_above(i, 'wu5', UDT_THRUST), self.udt_text),
+            'WBT-SPT': (self.spt_thrust, lambda i: f'5d S&P {self.return5(i) * 100:+.1f}%'),
+            'BAM': (self.deemer, lambda i: f"10d A/D {self.get(i, 'bam'):.2f}"),
+            'LOWRY-UP': (self.lowry_up, self.up_volume_text),
+            'RASI+500': (self.rasi_confirmation, self.rasi_text),
+            'WBT-ADT-': (lambda i: self.crosses_below(i, 'w5', ADT_CAPITULATION), self.adt_text),
+            'WBT-UDT-': (lambda i: self.crosses_below(i, 'wu5', UDT_CAPITULATION), self.udt_text),
+            'RASI-FAIL': (self.rasi_failure, self.rasi_text),
+            'LOWRY-DN': (lambda i: self.get(i, 'upv') is not None and self.get(i, 'upv') <= 10, self.up_volume_text),
+            'HINDENBURG': (self.hindenburg_cluster,
+                           lambda i: f"NH {self.per_issue(i, 'nh'):.1f}% / NL {self.per_issue(i, 'nl'):.1f}%"),
+            'NARROW': (self.narrow_high, lambda i: f"{self.get(i, 'p50'):.0f}% above 50-day"),
+            'TROOPS': (self.small_mid_lag, lambda i: f"mid/small RASI {self.get(i, 'rasiS'):.0f}"),
+            'VIX-BACK': (self.backwardation, lambda i: f'VIX/VIX3M {self.vix_ratio(i):.2f}'),
+            'XLK-OS': (lambda i: self.oversold(i, 'pxlk'),
+                       lambda i: f"XLK {self.get(i, 'xlk'):.2f}, PPO {self.get(i, 'pxlk'):.2f}"),
+            'SMH-OS': (lambda i: self.oversold(i, 'psmh'),
+                       lambda i: f"SMH {self.get(i, 'smh'):.2f}, PPO {self.get(i, 'psmh'):.2f}"),
+        }
+
+    # readings
+    def get(self, i, key):
+        return self.rows[i].get(key)
+
+    def return5(self, i):
+        return self.spx[i] / self.spx[i - 5] - 1 if i >= 5 else None
+
+    def per_issue(self, i, key):
+        """New highs or lows as a percent of issues traded."""
+        count, issues = self.get(i, key), self.get(i, 'n')
+        return count / issues * 100 if count is not None and issues else None
+
+    def vix_ratio(self, i):
+        vix, vix3m = self.get(i, 'vix'), self.get(i, 'v3')
+        return vix / vix3m if vix and vix3m else None
+
+    def crosses_above(self, i, key, level):
+        now, before = self.get(i, key), self.get(i - 1, key)
+        return now is not None and now > level and not (before is not None and before > level)
+
+    def crosses_below(self, i, key, level):
+        now, before = self.get(i, key), self.get(i - 1, key)
+        return now is not None and now < level and not (before is not None and before < level)
+
+    def at_52_week_high(self, i):
+        return i >= 252 and self.spx[i] >= max(self.spx[i - 252:i])
+
+    # rules
+    def zweig(self, i):
+        return self.crosses_above(i, 'zbt', ZBT_HIGH) and any(
+            (self.get(k, 'zbt') or 1) < ZBT_LOW for k in range(max(0, i - 10), i + 1))
+
+    def spt_thrust(self, i):
+        now, before = self.return5(i), self.return5(i - 1)
+        return now is not None and now > SPT_THRUST and not (before and before > SPT_THRUST)
+
+    def deemer(self, i):
+        now, before = self.get(i, 'bam'), self.get(i - 1, 'bam')
+        return now is not None and now >= DEEMER and not (before and before >= DEEMER)
+
+    def lowry_up(self, i):
+        """A 90% up day, or two 80% up days in a row, within 20 sessions of a 90% down day."""
+        now, before = self.get(i, 'upv'), self.get(i - 1, 'upv')
+        if now is None or not (now >= 90 or (now >= 80 and before and before >= 80)):
+            return False
+        return any(self.get(k, 'upv') is not None and self.get(k, 'upv') <= 10 for k in range(max(0, i - 20), i))
+
+    def rasi_confirmation(self, i):
+        return self.crosses_above(i, 'rasi', 500) and any(
+            self.get(k, 'rasi') < -500 for k in range(max(0, i - 250), i))
+
+    def rasi_failure(self, i):
+        """After a washout below -500, a rally that peaks between 0 and +500 and then gives back 150 points."""
+        washout = next((k for k in range(i, max(-1, i - 251), -1) if self.get(k, 'rasi') < -500), None)
+        if washout is None:
+            return False
+        peak = max(self.get(k, 'rasi') for k in range(washout, i + 1))
+        return 0 <= peak < 500 and self.get(i, 'rasi') <= peak - 150 and self.get(i - 1, 'rasi') > peak - 150
+
+    def hindenburg(self, i):
+        highs, lows = self.per_issue(i, 'nh'), self.per_issue(i, 'nl')
+        return (highs is not None and lows is not None and highs >= 2.2 and lows >= 2.2
+                and i >= 50 and self.spx[i] > self.spx[i - 50] and self.get(i, 'ramo') < 0
+                and self.get(i, 'nh') <= 2 * self.get(i, 'nl'))
+
+    def hindenburg_cluster(self, i):
+        return self.hindenburg(i) and any(self.hindenburg(k) for k in range(max(0, i - 36), i))
+
+    def narrow_high(self, i):
+        return self.at_52_week_high(i) and self.get(i, 'p50') is not None and self.get(i, 'p50') < 50
+
+    def small_mid_lag(self, i):
+        return self.at_52_week_high(i) and self.get(i, 'rasiS') is not None and self.get(i, 'rasiS') < -300
+
+    def backwardation(self, i):
+        now, before = self.vix_ratio(i), self.vix_ratio(i - 1)
+        return now is not None and now >= 1 and not (before is not None and before >= 1)
+
+    def oversold(self, i, key):
+        """First oversold reading since the PPO was last above zero."""
+        now = self.get(i, key)
+        if now is None or now > PPO_OVERSOLD:
+            return False
         for k in range(i - 1, -1, -1):
-            p = g(k, key)
-            if p is None: return True
-            if p > 0: return True
-            if p <= -2.5: return False
+            earlier = self.get(k, key)
+            if earlier is None or earlier > 0:
+                return True
+            if earlier <= PPO_OVERSOLD:
+                return False
         return True
-    return f
-f2 = lambda v: f'{v:.2f}'
-SIG = {
- 'ZBT': (zbt_c, lambda i: f"EMA {g(i,'zbt'):.3f}"),
- 'WBT-ADT': (lambda i: cross(i, 'w5', 0.7366), lambda i: f"5d A/(A+D) {g(i,'w5'):.3f}"),
- 'WBT-UDT': (lambda i: g(i, 'wu5') is not None and cross(i, 'wu5', 0.7788), lambda i: f"5d up-vol {g(i,'wu5'):.3f}"),
- 'WBT-SPT': (lambda i: spt(i) is not None and spt(i) > 0.1005 and not (spt(i - 1) and spt(i - 1) > 0.1005), lambda i: f"5d S&P {spt(i)*100:+.1f}%"),
- 'BAM': (lambda i: g(i, 'bam') is not None and g(i, 'bam') >= 1.97 and not (g(i - 1, 'bam') and g(i - 1, 'bam') >= 1.97), lambda i: f"10d A/D {g(i,'bam'):.2f}"),
- 'LOWRY-UP': (lowry, lambda i: f"up-volume {g(i,'upv'):.1f}%"),
- 'RASI+500': (rasibull, lambda i: f"RASI {g(i,'rasi'):.0f}"),
- 'WBT-ADT-': (lambda i: cross(i, 'w5', 0.1905, False), lambda i: f"5d A/(A+D) {g(i,'w5'):.3f}"),
- 'WBT-UDT-': (lambda i: g(i, 'wu5') is not None and cross(i, 'wu5', 0.1641, False), lambda i: f"5d up-vol {g(i,'wu5'):.3f}"),
- 'RASI-FAIL': (rasifail, lambda i: f"RASI {g(i,'rasi'):.0f}"),
- 'LOWRY-DN': (lambda i: g(i, 'upv') is not None and g(i, 'upv') <= 10, lambda i: f"up-volume {g(i,'upv'):.1f}%"),
- 'HINDENBURG': (hoc, lambda i: f"NH {nhp(i):.1f}% / NL {nlp(i):.1f}%"),
- 'NARROW': (lambda i: hi252(i) and g(i, 'p50') is not None and g(i, 'p50') < 50, lambda i: f"{g(i,'p50'):.0f}% above 50-day"),
- 'TROOPS': (lambda i: hi252(i) and g(i, 'rasiS') is not None and g(i, 'rasiS') < -300, lambda i: f"mid/small RASI {g(i,'rasiS'):.0f}"),
- 'VIX-BACK': (vb, lambda i: f"VIX/VIX3M {g(i,'vix')/g(i,'v3'):.2f}"),
- 'XLK-OS': (os_('pxlk'), lambda i: f"XLK {g(i,'xlk'):.2f}, PPO {g(i,'pxlk'):.2f}"),
- 'SMH-OS': (os_('psmh'), lambda i: f"SMH {g(i,'smh'):.2f}, PPO {g(i,'psmh'):.2f}"),
-}
-SD = jload('signals_full.json'); sigs = SD['rows']
-known = {(s['code'], s['dt']) for s in sigs}
-meta = {}
-for s in sigs: meta[s['code']] = (s['name'], s['dir'])
-OWN = {'XLK-OS': 'xlk', 'SMH-OS': 'smh'}
-first_new = IDX[new[0]['dt']]
-# drop any stored signal on/after the recomputed session (it gets re-evaluated), except weekly VIX-TERM (rebuilt below)
-sigs = [s for s in sigs if s['code'] != 'VIX-TERM' and IDX.get(s['dt'], -1) < first_new]
-lastfire = {}
-for s in sigs:
-    if s['dt'] in IDX: lastfire[s['code']] = max(lastfire.get(s['code'], -1), IDX[s['dt']])
-added = []
-for code, (cond, det) in SIG.items():
-    if code not in meta: continue
-    for i in range(max(first_new, 260), N):
-        try: ok = cond(i)
-        except (TypeError, ZeroDivisionError): ok = False
-        if ok and (code in OWN or i - lastfire.get(code, -10**9) >= 30):
-            lastfire[code] = i
-            s = {'code': code, 'name': meta[code][0], 'dir': meta[code][1], 'dt': rows[i]['dt'], 'spx': spx[i], 'detail': det(i), 'era': '2000+'}
-            sigs.append(s); added.append(s)
-# weekly VIX/VIX3M spike-unwind signal, rebuilt each run from the weekly closes
-W = []
-for i, r in enumerate(rows):
-    if r['vix'] is None or r['v3'] is None: continue
-    wk = D.date.fromisoformat(r['dt']).isocalendar()[:2]
-    v = r['vix'] / r['v3']
-    if W and W[-1]['wk'] == wk: W[-1] = {'wk': wk, 'dt': r['dt'], 'i': i, 'v': v}
-    else: W.append({'wk': wk, 'dt': r['dt'], 'i': i, 'v': v})
-armed = None
-fmt = lambda d: D.date.fromisoformat(d).strftime('%b %-d, %Y')
-vt_name, vt_dir = meta.get('VIX-TERM', ('VIX/VIX3M spike unwinds (weekly)', '▲ Bullish'))
-for w in W:
-    if w['v'] > 1.13:
-        if not armed or w['v'] >= armed['v']: armed = w
-        continue
-    if armed and w['v'] <= 1.0:
-        s = {'code': 'VIX-TERM', 'name': vt_name, 'dir': vt_dir, 'dt': w['dt'], 'spx': spx[w['i']],
-             'detail': f"weekly peak {armed['v']:.2f} ({fmt(armed['dt'])}) → {w['v']:.2f}", 'era': '2000+'}
-        sigs.append(s)
-        if w['i'] >= first_new: added.append(s)
-        armed = None
-# forward results: fill / refresh every signal whose windows were still open
-for s in sigs:
-    i = IDX.get(s['dt'])
-    if i is None: continue
-    if i + 252 >= N - 1 or any(s.get(k) is None for k in ('f1', 'f3', 'f6', 'f12', 'dd63')):
-        s['f1'], s['f3'], s['f6'], s['f12'] = fwd(spx, i, 21), fwd(spx, i, 63), fwd(spx, i, 126), fwd(spx, i, 252)
-        s['dd63'] = ddw(spx, i)
-        if s['code'] in OWN:
-            arr = [r[OWN[s['code']]] for r in rows]
-            s['own1'], s['own3'], s['own12'], s['ownDD'] = fwd(arr, i, 21), fwd(arr, i, 63), fwd(arr, i, 252), ddw(arr, i, 6)
-    for k in ('f1', 'f3', 'f6', 'f12', 'dd63'): s.setdefault(k, None)
-order = ['code', 'name', 'dir', 'dt', 'spx', 'f1', 'f3', 'f6', 'f12', 'dd63', 'own1', 'own3', 'own12', 'ownDD', 'detail', 'era']
-sigs = [{k: s[k] for k in order if k in s} for s in sigs]
-sigs.sort(key=lambda s: (s['dt'], s['code']))
-SD['rows'] = sigs; jsave('signals_full.json', SD)
-REPORT['new_signals'] = [f"{s['dir']} {s['name']} · {s['dt']}" for s in added if (s['code'], s['dt']) not in known]
 
-def summ(xs):
-    o = {'n': len(xs)}
-    for k in ('f1', 'f3', 'f6', 'f12'):
-        v = [x[k] for x in xs if x.get(k) is not None]
-        o[k] = round(st.mean(v), 1) if v else None; o[k + 'w'] = round(100 * sum(1 for y in v if y > 0) / len(v)) if v else None
-    v = [x['dd63'] for x in xs if x.get('dd63') is not None]
-    o['dd'] = round(st.mean(v), 1) if v else None; o['dd10'] = round(100 * sum(1 for y in v if y <= -10) / len(v)) if v else None
-    return o
-SS = jload('sigstats_full.json'); stats = []
-for r in SS['rows']:
-    if r['code'] == 'BASE':
-        base = [{'f1': fwd(spx, i, 21), 'f3': fwd(spx, i, 63), 'f6': fwd(spx, i, 126), 'f12': fwd(spx, i, 252), 'dd63': ddw(spx, i)} for i in range(260, N)]
-        stats.append({**r, **summ(base), 'n': None, 'n2000': None})
-    else:
-        xs = [s for s in sigs if s['code'] == r['code']]
-        stats.append({**r, **summ(xs), 'n2000': sum(1 for s in xs if s['dt'] >= '2000')})
-SS['rows'] = stats; jsave('sigstats_full.json', SS)
+    # detail text used by more than one signal
+    def adt_text(self, i):
+        return f"5d A/(A+D) {self.get(i, 'w5'):.3f}"
 
-# ---------------------------------------------------------------- VIX backwardation rule and episodes
-vi = [i for i, r in enumerate(rows) if r['vix'] and r['v3']]
-start = vi[0]
-eq, bh, out_days, exits, peak, mdd, bpk, bmdd, inside = 1.0, 1.0, 0, 0, 1.0, 0.0, 1.0, 0.0, True
-for i in range(start + 1, N):
-    ret = spx[i] / spx[i - 1] - 1
-    prev_back = rows[i - 1]['vix'] and rows[i - 1]['v3'] and rows[i - 1]['vix'] / rows[i - 1]['v3'] >= 1
-    if inside and prev_back: inside = False; exits += 1
-    elif not inside and not prev_back: inside = True
-    if inside: eq *= 1 + ret
-    else: out_days += 1
-    bh *= 1 + ret
-    peak = max(peak, eq); mdd = min(mdd, eq / peak - 1); bpk = max(bpk, bh); bmdd = min(bmdd, bh / bpk - 1)
-yrs = (D.date.fromisoformat(rows[-1]['dt']) - D.date.fromisoformat(rows[start]['dt'])).days / 365.25
-VR = jload('vixrule.json')
-VR['rows'] = [{**VR['rows'][0], 'from': rows[start]['dt'], 'cagr': round(eq ** (1 / yrs) - 1, 4), 'bhCagr': round(bh ** (1 / yrs) - 1, 4),
-               'mdd': round(mdd, 4), 'bhMdd': round(bmdd, 4), 'pctOut': round(out_days / (N - start - 1), 2), 'episodes': exits}]
-jsave('vixrule.json', VR)
-eps, cur = [], None
-for i in vi:
-    back = rows[i]['vix'] / rows[i]['v3'] >= 1
-    if back and cur is None: cur = {'s': i, 'lo': spx[i]}
-    if back and cur: cur['lo'] = min(cur['lo'], spx[i])
-    if not back and cur is not None:
-        if i - cur['s'] >= 3: eps.append({'start': rows[cur['s']]['dt'], 'end': rows[i]['dt'], 'len': i - cur['s'], 'spxChg': round(spx[i] / spx[cur['s']] - 1, 4), 'maxDD': round(cur['lo'] / spx[cur['s']] - 1, 4)})
-        cur = None
-if cur is not None and N - 1 - cur['s'] + 1 >= 3:
-    eps.append({'start': rows[cur['s']]['dt'], 'end': None, 'len': N - cur['s'], 'spxChg': round(spx[-1] / spx[cur['s']] - 1, 4), 'maxDD': round(cur['lo'] / spx[cur['s']] - 1, 4)})
-VE = jload('vixeps.json'); VE['rows'] = eps; jsave('vixeps.json', VE)
+    def udt_text(self, i):
+        return f"5d up-vol {self.get(i, 'wu5'):.3f}"
+
+    def up_volume_text(self, i):
+        return f"up-volume {self.get(i, 'upv'):.1f}%"
+
+    def rasi_text(self, i):
+        return f"RASI {self.get(i, 'rasi'):.0f}"
+
+
+def last_of_each_week(rows, ratio):
+    """The last session of each ISO week that has a VIX/VIX3M reading."""
+    weeks = []
+    for i, r in enumerate(rows):
+        value = ratio(r)
+        if value is None:
+            continue
+        week = dt.date.fromisoformat(r['dt']).isocalendar()[:2]
+        entry = {'week': week, 'dt': r['dt'], 'i': i, 'v': value}
+        if weeks and weeks[-1]['week'] == week:
+            weeks[-1] = entry
+        else:
+            weeks.append(entry)
+    return weeks
+
+
+def long_date(iso):
+    return dt.date.fromisoformat(iso).strftime('%b %-d, %Y')
+
+
+def weekly_vix_signals(rows, name, direction):
+    """Weekly VIX/VIX3M rises above 1.13, then falls back to 1.00 or below."""
+    weeks = last_of_each_week(rows, lambda r: None if r['vix'] is None or r['v3'] is None else r['vix'] / r['v3'])
+    peak = None
+    found = []
+    for week in weeks:
+        if week['v'] > VIX_SPIKE:
+            if not peak or week['v'] >= peak['v']:
+                peak = week
+        elif peak and week['v'] <= VIX_UNWOUND:
+            found.append({'code': 'VIX-TERM', 'name': name, 'dir': direction, 'dt': week['dt'],
+                          'spx': rows[week['i']]['spx'],
+                          'detail': f"weekly peak {peak['v']:.2f} ({long_date(peak['dt'])}) → {week['v']:.2f}",
+                          'era': '2000+'})
+            peak = None
+    return found
+
+
+def fill_forward_results(signals, rows, index_of):
+    """Forward returns for every signal whose windows were still open."""
+    spx = [r['spx'] for r in rows]
+    fields = ('f1', 'f3', 'f6', 'f12', 'dd63')
+    for s in signals:
+        i = index_of.get(s['dt'])
+        if i is None:
+            continue
+        if i + 252 >= len(rows) - 1 or any(s.get(k) is None for k in fields):
+            for key, sessions in (('f1', 21), ('f3', 63), ('f6', 126), ('f12', 252)):
+                s[key] = forward_return(spx, i, sessions)
+            s['dd63'] = worst_drop(spx, i)
+            if s['code'] in OWN_PRICE:
+                own = [r[OWN_PRICE[s['code']]] for r in rows]
+                for key, sessions in (('own1', 21), ('own3', 63), ('own12', 252)):
+                    s[key] = forward_return(own, i, sessions)
+                s['ownDD'] = worst_drop(own, i, 6)
+
+
+def update_signals(stored, rows, index_of, first_new):
+    """Re-evaluate every signal from row first_new on. Returns the full list and the labels of the new ones."""
+    known = {(s['code'], s['dt']) for s in stored}
+    meta = {s['code']: (s['name'], s['dir']) for s in stored}
+    signals = [s for s in stored if s['code'] != 'VIX-TERM' and index_of.get(s['dt'], -1) < first_new]
+    last_fired = {}
+    for s in signals:
+        if s['dt'] in index_of:
+            last_fired[s['code']] = max(last_fired.get(s['code'], -1), index_of[s['dt']])
+
+    fired = []
+    for code, (rule, detail) in SignalRules(rows).table.items():
+        if code not in meta:   # names and directions come from the stored file
+            continue
+        for i in range(max(first_new, SIGNAL_START), len(rows)):
+            try:
+                on = rule(i)
+            except (TypeError, ZeroDivisionError):   # a reading the rule needs is missing that day
+                on = False
+            if on and (code in OWN_PRICE or i - last_fired.get(code, -10**9) >= SIGNAL_GAP):
+                last_fired[code] = i
+                fired.append({'code': code, 'name': meta[code][0], 'dir': meta[code][1], 'dt': rows[i]['dt'],
+                              'spx': rows[i]['spx'], 'detail': detail(i), 'era': '2000+'})
+    # the weekly signal is rebuilt in full each run
+    weekly = weekly_vix_signals(rows, *meta.get('VIX-TERM', ('VIX/VIX3M spike unwinds (weekly)', '▲ Bullish')))
+    signals += fired + weekly
+    fired += [s for s in weekly if index_of[s['dt']] >= first_new]
+
+    fill_forward_results(signals, rows, index_of)
+    order = ['code', 'name', 'dir', 'dt', 'spx', 'f1', 'f3', 'f6', 'f12', 'dd63', 'own1', 'own3', 'own12', 'ownDD',
+             'detail', 'era']
+    signals = [{k: s[k] for k in order if k in s} for s in signals]
+    signals.sort(key=lambda s: (s['dt'], s['code']))
+    new_labels = [f"{s['dir']} {s['name']} · {s['dt']}" for s in fired if (s['code'], s['dt']) not in known]
+    return signals, new_labels
+
+
+def present(items, key):
+    return [x[key] for x in items if x.get(key) is not None]
+
+
+def return_stats(items, keys):
+    """Average and percent positive for each forward-return field."""
+    out = {}
+    for key in keys:
+        values = present(items, key)
+        out[key] = round(st.mean(values), 1) if values else None
+        out[key + 'w'] = round(100 * sum(v > 0 for v in values) / len(values)) if values else None
+    return out
+
+
+def signal_stats(items):
+    drops = present(items, 'dd63')
+    return {'n': len(items), **return_stats(items, ('f1', 'f3', 'f6', 'f12')),
+            'dd': round(st.mean(drops), 1) if drops else None,
+            'dd10': round(100 * sum(v <= -10 for v in drops) / len(drops)) if drops else None}
+
+
+def update_signal_stats(stats_rows, signals, spx):
+    out = []
+    for r in stats_rows:
+        if r['code'] == 'BASE':
+            base = [{'f1': forward_return(spx, i, 21), 'f3': forward_return(spx, i, 63),
+                     'f6': forward_return(spx, i, 126), 'f12': forward_return(spx, i, 252),
+                     'dd63': worst_drop(spx, i)} for i in range(SIGNAL_START, len(spx))]
+            out.append({**r, **signal_stats(base), 'n': None, 'n2000': None})
+        else:
+            items = [s for s in signals if s['code'] == r['code']]
+            out.append({**r, **signal_stats(items), 'n2000': sum(s['dt'] >= '2000' for s in items)})
+    return out
+
+
+# ---------------------------------------------------------------- VIX backwardation
+def backwardated(row):
+    return row['vix'] and row['v3'] and row['vix'] / row['v3'] >= 1
+
+
+def backtest_vix_rule(rows, start):
+    """Hold the S&P except on the day after a backwardated close, against buy-and-hold."""
+    equity = hold = equity_peak = hold_peak = 1.0
+    drawdown = hold_drawdown = 0.0
+    days_out = exits = 0
+    invested = True
+    for i in range(start + 1, len(rows)):
+        day_return = rows[i]['spx'] / rows[i - 1]['spx'] - 1
+        exit_today = backwardated(rows[i - 1])
+        if invested and exit_today:
+            exits += 1
+        invested = not exit_today
+        if invested:
+            equity *= 1 + day_return
+        else:
+            days_out += 1
+        hold *= 1 + day_return
+        equity_peak, hold_peak = max(equity_peak, equity), max(hold_peak, hold)
+        drawdown = min(drawdown, equity / equity_peak - 1)
+        hold_drawdown = min(hold_drawdown, hold / hold_peak - 1)
+    years = (dt.date.fromisoformat(rows[-1]['dt']) - dt.date.fromisoformat(rows[start]['dt'])).days / 365.25
+    return {'from': rows[start]['dt'], 'cagr': round(equity ** (1 / years) - 1, 4),
+            'bhCagr': round(hold ** (1 / years) - 1, 4), 'mdd': round(drawdown, 4), 'bhMdd': round(hold_drawdown, 4),
+            'pctOut': round(days_out / (len(rows) - start - 1), 2), 'episodes': exits}
+
+
+def vix_episodes(rows, vix_days):
+    """Backwardation spells of three sessions or more. A spell still running has no end date."""
+    def episode(start, low, end, length, last):
+        first = rows[start]['spx']
+        return {'start': rows[start]['dt'], 'end': end, 'len': length,
+                'spxChg': round(last / first - 1, 4), 'maxDD': round(low / first - 1, 4)}
+
+    episodes = []
+    start = low = None
+    for i in vix_days:
+        if backwardated(rows[i]):
+            if start is None:
+                start, low = i, rows[i]['spx']
+            low = min(low, rows[i]['spx'])
+        elif start is not None:
+            if i - start >= 3:
+                episodes.append(episode(start, low, rows[i]['dt'], i - start, rows[i]['spx']))
+            start = None
+    if start is not None and len(rows) - start >= 3:
+        episodes.append(episode(start, low, None, len(rows) - start, rows[-1]['spx']))
+    return episodes
+
 
 # ---------------------------------------------------------------- Carson CTA replica
-CW = {'spx': 44, 'mid': 2.5, 'ndx': 25, 'rut': 2.5, 'efa': 19, 'eem': 7}; HZ = [10, 20, 60, 120, 250]
-cd = Y['ctaDates']; C = Y['cta']
-def trend(arr, t):
-    if t < 251 or arr[t] is None: return None
-    rets = [arr[k] / arr[k - 1] - 1 for k in range(t - 59, t + 1) if arr[k] is not None and arr[k - 1] is not None]
-    if len(rets) < 40: return None
-    vol = st.pstdev(rets)
-    if not vol: return None
-    sc = []
-    for L in HZ:
-        if arr[t - L] is None: return None
-        z = (arr[t] / arr[t - L] - 1) / (vol * math.sqrt(L)); sc.append(max(-3, min(3, z)) / 3)
-    return sum(sc) / len(sc)
-def expo_at(t):
-    num = den = 0; per = {}
-    for k, w in CW.items():
-        if k not in C: continue
-        s = trend(C[k], t)
-        if s is None: continue
-        per[k] = s; num += w * s; den += w
-    return (100 * num / den if den else None), per
-CTD = jload('cta_daily.json'); cdr = CTD['rows']; cdates = {r['dt'] for r in cdr}
-if CHECK:
-    pos = {d: i for i, d in enumerate(cd)}; diffs = []
-    for r in cdr[-250:]:
-        t = pos.get(r['dt'])
-        if t is None: continue
-        e, _ = expo_at(t)
-        if e is not None: diffs.append(abs(e - r['expo']))
-    REPORT['check_cta'] = {'n': len(diffs), 'mean_abs_diff': round(st.mean(diffs), 2) if diffs else None, 'max_abs_diff': round(max(diffs), 2) if diffs else None}
-lastc = cdr[-1]['dt']
-cdr = [r for r in cdr if r['dt'] < lastc]
-for t, d in enumerate(cd):
-    if d < lastc: continue
-    e, per = expo_at(t)
-    if e is None: continue
-    a = C.get('acwi', [None] * len(cd))[t]
-    cdr.append({'dt': d, 'expo': round(e, 1), 'spx': round(C['spx'][t], 1), 'acwi': None if a is None else round(a, 2)})
-    lastper = (d, e, per)
-CTD['rows'] = cdr; jsave('cta_daily.json', CTD)
-d_now, e_now, per = lastper
-since23 = [r['expo'] for r in cdr if r['dt'] >= '2023-01-01']
-CN = jload('cta_now.json')
-CN['rows'] = [{'dt': d_now, 'expo': round(e_now, 1), 'pct23': round(100 * sum(1 for v in since23 if v <= round(e_now, 1)) / len(since23), 1),
-               'spx500': round(per.get('spx', 0) * 100), 'sp400': round(per.get('mid', 0) * 100), 'ndx': round(per.get('ndx', 0) * 100),
-               'rut': round(per.get('rut', 0) * 100), 'efa': round(per.get('efa', 0) * 100), 'eem': round(per.get('eem', 0) * 100)}]
-jsave('cta_now.json', CN)
-# dots: continue the state machine. A dot is a close that crosses down to <= -4% after the model has re-armed
-# (exposure back above +10% since the last dot) and at least 20 sessions after the last dot. Rule set 2026-11-29 from
-# Carson's chart: his marked entries came 29+ sessions apart after recoveries to >= +21%; unmarked re-entries came
-# within 15 sessions after recoveries of <= +6%. (Before 2026-11-29: any close <= -4% once re-armed, 10+ sessions apart.)
-DT = jload('cta_dots.json'); dots = DT['rows']
-ci = {r['dt']: i for i, r in enumerate(cdr)}
-last = dots[-1]; armed = last.get('rearmDt') is not None
-for r in cdr:
-    if r['dt'] <= last['dt']: continue
-    if not armed and r['expo'] > 10:
-        armed = True; last['rearmDt'] = r['dt']
-    elif armed and r['expo'] <= -4 and ci[r['dt']] > 0 and cdr[ci[r['dt']] - 1]['expo'] > -4 and ci[r['dt']] - ci.get(last['dt'], -999) >= 20:
-        i = IDX.get(r['dt'])
-        reg = 'Uptrend' if i is not None and i >= 200 and spx[i] > st.mean(spx[i - 199:i + 1]) else 'Downtrend'
-        last = {'dt': r['dt'], 'expo': r['expo'], 'acwi': r['acwi'], 'spx': round(r['spx']), 'troughDt': r['dt'], 'troughExpo': round(r['expo']),
-                'rearmDt': None, 'f1': None, 'f3': None, 'f6': None, 'f12': None, 'ddNext63': None, 'daysToLow': None, 'lowDt': None,
-                'inCarson': '', 'regime': reg, 'window': '2023+'}
-        dots.append(last); armed = False
-        REPORT['new_signals'].append(f"● Carson CTA extreme-short dot · {r['dt']}")
-for dtt in dots:
-    i = IDX.get(dtt['dt'])
-    if i is None or i + 252 < N - 1 and dtt.get('f12') is not None: continue
-    dtt['f1'], dtt['f3'], dtt['f6'], dtt['f12'] = fwd(spx, i, 21), fwd(spx, i, 63), fwd(spx, i, 126), fwd(spx, i, 252)
-    w = spx[i:i + 64]; m = min(range(len(w)), key=lambda k: w[k])
-    dtt['ddNext63'] = round((w[m] / spx[i] - 1) * 100, 1); dtt['daysToLow'] = m; dtt['lowDt'] = rows[i + m]['dt']
-    if dtt['dt'] in ci:
-        endd = dtt.get('rearmDt') or cdr[-1]['dt']
-        seg = [r for r in cdr if dtt['dt'] <= r['dt'] <= endd]
-        lo = min(seg, key=lambda r: r['expo']); dtt['troughDt'] = lo['dt']; dtt['troughExpo'] = round(lo['expo'])
-jsave('cta_dots.json', DT)
-CS = jload('cta_stats.json')
-def cst(xs):
-    o = {'n': len(xs)}
-    for k in ('f1', 'f3', 'f12'):
-        v = [x[k] for x in xs if x.get(k) is not None]
-        o[k] = round(st.mean(v), 1) if v else None; o[k + 'w'] = round(100 * sum(1 for y in v if y > 0) / len(v)) if v else None
-    v = [x['ddNext63'] for x in xs if x.get('ddNext63') is not None]; o['dd'] = round(st.mean(v), 1) if v else None
-    v = [x['daysToLow'] for x in xs if x.get('daysToLow') is not None]; o['dtl'] = round(st.median(v)) if v else None
-    return o
-full = [d for d in dots if d['window'] != '2023+ start only']
-grp = {'All dots since 2000': full, 'S&P above 200-day at dot': [d for d in full if d['regime'] == 'Uptrend'],
-       'S&P below 200-day at dot': [d for d in full if d['regime'] == 'Downtrend'], 'Since 2023 (Carson window)': [d for d in dots if d['window'] == '2023+']}
-i0 = next(i for i, r in enumerate(rows) if r['dt'] >= '2000-01-01')
-newcs = []
-for r in CS['rows']:
-    if r['group'] in grp: newcs.append({**r, **cst(grp[r['group']])})
-    else:
-        b = cst([{'f1': fwd(spx, i, 21), 'f3': fwd(spx, i, 63), 'f12': fwd(spx, i, 252)} for i in range(i0, N)])
-        newcs.append({**r, **{k: b[k] for k in ('f1', 'f1w', 'f3', 'f3w', 'f12', 'f12w')}})
-CS['rows'] = newcs; jsave('cta_stats.json', CS)
+def check_cta(stored, dates, closes):
+    position = {date: t for t, date in enumerate(dates)}
+    diffs = []
+    for r in stored[-250:]:
+        if r['dt'] in position:
+            exposure, _ = cta_exposure(closes, position[r['dt']])
+            if exposure is not None:
+                diffs.append(abs(exposure - r['expo']))
+    return {'n': len(diffs), 'mean_abs_diff': round(st.mean(diffs), 2) if diffs else None,
+            'max_abs_diff': round(max(diffs), 2) if diffs else None}
 
-# ---------------------------------------------------------------- FRED liquidity (weekly, Wednesdays, since 2024)
-def series(k): return [(d, v) for d, v in F[k]]
-def at(s, d):
-    v = None
-    for x, y in s:
-        if x <= d: v = y
-        else: break
-    return v
-W_ = series('WALCL'); T_ = dict(series('WTREGEN')); RR = series('RRPONTSYD'); HY = series('BAMLH0A0HYM2'); NF = series('NFCI')
-liq = []
-for d, w in W_:
-    if d < '2024-01-01': continue
-    tga = T_.get(d); rrp = at(RR, d) or 0.0
-    if tga is None: continue
-    nl = round(w / 1e3 - tga / 1e3 - rrp)
-    liq.append({'dt': d, 'netliq': float(nl), 'walcl': float(round(w / 1e3)), 'tga': float(round(tga / 1e3)), 'rrp': float(round(rrp)),
-                'hy': at(HY, d), 'nfci': at(NF, d), 'chg13': None})
-for i in range(13, len(liq)): liq[i]['chg13'] = liq[i]['netliq'] - liq[i - 13]['netliq']
-if CHECK:
-    old = {r['dt']: r for r in jload('liq.json')['rows']}
-    REPORT['check_liq'] = [(r['dt'], r['netliq'], old[r['dt']]['netliq'], r['hy'], old[r['dt']]['hy']) for r in liq[-4:] if r['dt'] in old]
-LQ = jload('liq.json'); LQ['rows'] = liq; jsave('liq.json', LQ)
 
-# ---------------------------------------------------------------- digest: each gauge's call, flips, history, next triggers
-# Mirrors the dashboard's gauge rules (app.js chip()) so the page and the push message read the same verdict.
-def now_at(n):
-    """The page's 'now' readings using only the first n sessions."""
-    d = rows; r = d[n - 1]
-    low = next((k for k in range(n - 1, max(0, n - 11) - 1, -1) if d[k]['zbt'] is not None and d[k]['zbt'] < 0.40), -1)
-    fired = None
-    for k in range(max(1, n - 10), n):
-        if d[k]['zbt'] > 0.615 and d[k - 1]['zbt'] <= 0.615 and any(d[j]['zbt'] < 0.40 for j in range(max(0, k - 10), k + 1)): fired = d[k]['dt']
-    left = low + 10 - (n - 1) if low >= 0 else None
-    need = None
-    if left and left > 0:
-        q = (9 / 11) ** left; need = (0.615 - r['zbt'] * q) / (1 - q)
-    dn90 = next((d[k]['dt'] for k in range(n - 1, max(0, n - 20) - 1, -1) if d[k]['upv'] is not None and d[k]['upv'] <= 10), None)
-    rasi10 = r['rasi'] - d[n - 11]['rasi']; acc = rasi10 - (d[n - 11]['rasi'] - d[n - 21]['rasi'])
-    ew63 = (r['ewcw'] / d[n - 64]['ewcw'] - 1) * 100 if r['ewcw'] and d[n - 64]['ewcw'] else None
-    rmin = min(x['ramo'] for x in d[n - 10:n])
-    lo = next((k for k in range(n - 1, max(0, n - 251) - 1, -1) if d[k]['rasi'] < -500), -1)
-    pk = max(x['rasi'] for x in d[lo:n]) if lo >= 0 else None
-    fail = pk is not None and 0 <= pk < 500 and r['rasi'] <= pk - 150
-    return dict(r, zbtFired=fired, zbtLeft=left, zbtNeed=need, zbtLowDate=d[low]['dt'] if low >= 0 else None, dn90=dn90, rasi10=rasi10,
-                rasiAcc=acc, ew63=ew63, ramoMin10=rmin, rasiLo=d[lo]['dt'] if lo >= 0 else None, rasiPk=pk, rasiFail=fail, i=n - 1)
-def weekly_upto(n):
+def update_cta_daily(stored, dates, closes):
+    """Recompute the last stored day and append newer ones. Also returns the row for cta_now.json."""
+    last_stored = stored[-1]['dt']
+    daily = [r for r in stored if r['dt'] < last_stored]
+    for t, date in enumerate(dates):
+        if date < last_stored:
+            continue
+        exposure, signals = cta_exposure(closes, t)
+        if exposure is None:
+            continue
+        acwi = closes['acwi'][t] if 'acwi' in closes else None
+        daily.append({'dt': date, 'expo': round(exposure, 1), 'spx': round(closes['spx'][t], 1),
+                      'acwi': None if acwi is None else round(acwi, 2)})
+        latest_signals = signals
+    latest = daily[-1]
+    since_2023 = [r['expo'] for r in daily if r['dt'] >= '2023-01-01']
+    now = {'dt': latest['dt'], 'expo': latest['expo'],
+           'pct23': round(100 * sum(v <= latest['expo'] for v in since_2023) / len(since_2023), 1)}
+    for field, market in (('spx500', 'spx'), ('sp400', 'mid'), ('ndx', 'ndx'), ('rut', 'rut'), ('efa', 'efa'),
+                          ('eem', 'eem')):
+        now[field] = round(latest_signals.get(market, 0) * 100)
+    return daily, now
+
+
+def update_cta_dots(dots, daily, rows, index_of):
+    """Carry the dot rule (see common.py) forward from the last stored dot. Edits `dots`; returns the new dot dates."""
+    spx = [r['spx'] for r in rows]
+    day_of = {r['dt']: i for i, r in enumerate(daily)}
+    new_dates = []
+    last = dots[-1]
+    armed = last.get('rearmDt') is not None
+    for day, r in enumerate(daily):
+        if r['dt'] <= last['dt']:
+            continue
+        if not armed:
+            if r['expo'] > REARM_LEVEL:
+                armed = True
+                last['rearmDt'] = r['dt']
+            continue
+        crossed = day > 0 and r['expo'] <= DOT_LEVEL < daily[day - 1]['expo']
+        if crossed and day - day_of.get(last['dt'], -999) >= DOT_GAP:
+            last = {'dt': r['dt'], 'expo': r['expo'], 'acwi': r['acwi'], 'spx': round(r['spx']), 'troughDt': r['dt'],
+                    'troughExpo': round(r['expo']), 'rearmDt': None, 'f1': None, 'f3': None, 'f6': None, 'f12': None,
+                    'ddNext63': None, 'daysToLow': None, 'lowDt': None, 'inCarson': '',
+                    'regime': regime(spx, index_of.get(r['dt'])), 'window': '2023+'}
+            dots.append(last)
+            armed = False
+            new_dates.append(r['dt'])
+
+    for dot in dots:
+        i = index_of.get(dot['dt'])
+        if i is None or (i + 252 < len(rows) - 1 and dot.get('f12') is not None):
+            continue
+        for key, sessions in (('f1', 21), ('f3', 63), ('f6', 126), ('f12', 252)):
+            dot[key] = forward_return(spx, i, sessions)
+        window = spx[i:i + 64]
+        low = min(range(len(window)), key=lambda k: window[k])
+        dot['ddNext63'] = round((window[low] / spx[i] - 1) * 100, 1)
+        dot['daysToLow'] = low
+        dot['lowDt'] = rows[i + low]['dt']
+        if dot['dt'] in day_of:
+            end = dot.get('rearmDt') or daily[-1]['dt']
+            trough = min((r for r in daily if dot['dt'] <= r['dt'] <= end), key=lambda r: r['expo'])
+            dot['troughDt'] = trough['dt']
+            dot['troughExpo'] = round(trough['expo'])
+    return new_dates
+
+
+def update_cta_stats(stats_rows, dots, rows):
+    spx = [r['spx'] for r in rows]
+    model_dots = [d for d in dots if d['window'] != '2023+ start only']
+    groups = {'All dots since 2000': model_dots,
+              'S&P above 200-day at dot': [d for d in model_dots if d['regime'] == 'Uptrend'],
+              'S&P below 200-day at dot': [d for d in model_dots if d['regime'] == 'Downtrend'],
+              'Since 2023 (Carson window)': [d for d in dots if d['window'] == '2023+']}
+    keys = ('f1', 'f3', 'f12')
     out = []
-    for r in rows[:n]:
-        if r['vts'] is None: continue
-        wk = D.date.fromisoformat(r['dt']).isocalendar()[:2]
-        if out and out[-1][0] == wk: out[-1] = (wk, r['dt'], r['vts'])
-        else: out.append((wk, r['dt'], r['vts']))
+    for r in stats_rows:
+        if r['group'] in groups:
+            items = groups[r['group']]
+            drops, days_to_low = present(items, 'ddNext63'), present(items, 'daysToLow')
+            out.append({**r, 'n': len(items), **return_stats(items, keys),
+                        'dd': round(st.mean(drops), 1) if drops else None,
+                        'dtl': round(st.median(days_to_low)) if days_to_low else None})
+        else:   # base rate: every day since 2000
+            first = next(i for i, row in enumerate(rows) if row['dt'] >= '2000-01-01')
+            every_day = [{'f1': forward_return(spx, i, 21), 'f3': forward_return(spx, i, 63),
+                          'f12': forward_return(spx, i, 252)} for i in range(first, len(rows))]
+            out.append({**r, **return_stats(every_day, keys)})
+    return out
+
+
+# ---------------------------------------------------------------- FRED liquidity
+def latest_value(series, date):
+    """The last value in [(date, value), ...] on or before `date`."""
+    value = None
+    for d, v in series:
+        if d > date:
+            break
+        value = v
+    return value
+
+
+def liquidity_rows(fred):
+    """Weekly Fed net liquidity since 2024, in $ billions: WALCL - TGA - RRP."""
+    tga_by_date = dict(fred['WTREGEN'])
+    out = []
+    for date, walcl in fred['WALCL']:
+        tga = tga_by_date.get(date)
+        if date < '2024-01-01' or tga is None:
+            continue
+        rrp = latest_value(fred['RRPONTSYD'], date) or 0.0   # already in $ billions; the others are in millions
+        out.append({'dt': date, 'netliq': float(round(walcl / 1e3 - tga / 1e3 - rrp)),
+                    'walcl': float(round(walcl / 1e3)), 'tga': float(round(tga / 1e3)), 'rrp': float(round(rrp)),
+                    'hy': latest_value(fred['BAMLH0A0HYM2'], date), 'nfci': latest_value(fred['NFCI'], date),
+                    'chg13': None})
+    for i in range(13, len(out)):
+        out[i]['chg13'] = out[i]['netliq'] - out[i - 13]['netliq']
+    return out
+
+
+# ---------------------------------------------------------------- digest: gauge calls, flips, next triggers
+# These rules mirror the chip() function in the dashboard page's app.js (not in this repo), so the page and the digest
+# give the same verdict. Change both together.
+WORDS = {'ok': '▲ Bullish', 'warn': '◆ Setup', '': '· Neutral', 'bad': '▼ Bearish'}
+TALLY = (('b', 'ok'), ('w', 'warn'), ('z', ''), ('r', 'bad'))
+
+
+def readings(rows, n):
+    """The page's current readings, using only the first n sessions."""
+    today, now = n - 1, rows[n - 1]
+    low = next((k for k in range(today, max(0, n - 11) - 1, -1)
+                if rows[k]['zbt'] is not None and rows[k]['zbt'] < ZBT_LOW), None)
+    zbt_fired = None
+    for k in range(max(1, n - 10), n):
+        if rows[k]['zbt'] > ZBT_HIGH >= rows[k - 1]['zbt'] and any(
+                rows[j]['zbt'] < ZBT_LOW for j in range(max(0, k - 10), k + 1)):
+            zbt_fired = rows[k]['dt']
+    zbt_left = 0 if low is None else low + 10 - today
+    zbt_need = None
+    if zbt_left > 0:   # the average advance share that lifts the EMA to 0.615 in the sessions left
+        decay = (9 / 11) ** zbt_left
+        zbt_need = (ZBT_HIGH - now['zbt'] * decay) / (1 - decay)
+    down90 = next((rows[k]['dt'] for k in range(today, max(0, n - 20) - 1, -1)
+                   if rows[k]['upv'] is not None and rows[k]['upv'] <= 10), None)
+    rasi10 = now['rasi'] - rows[n - 11]['rasi']
+    ew63 = None
+    if now['ewcw'] and rows[n - 64]['ewcw']:
+        ew63 = (now['ewcw'] / rows[n - 64]['ewcw'] - 1) * 100
+    washout = next((k for k in range(today, max(0, n - 251) - 1, -1) if rows[k]['rasi'] < -500), None)
+    rasi_peak = None if washout is None else max(r['rasi'] for r in rows[washout:n])
+    return dict(now, zbtFired=zbt_fired, zbtLeft=zbt_left, zbtNeed=zbt_need,
+                zbtLowDate=None if low is None else rows[low]['dt'], dn90=down90, rasi10=rasi10,
+                rasiAcc=rasi10 - (rows[n - 11]['rasi'] - rows[n - 21]['rasi']), ew63=ew63,
+                ramoMin10=min(r['ramo'] for r in rows[n - 10:n]),
+                rasiLo=None if washout is None else rows[washout]['dt'], rasiPk=rasi_peak,
+                rasiFail=rasi_peak is not None and 0 <= rasi_peak < 500 and now['rasi'] <= rasi_peak - 150)
+
+
+def weekly_vix_state(rows):
+    """This week's reading, the spike waiting to unwind (if any), and the last (spike, unwind) pair."""
+    weeks = last_of_each_week(rows, lambda r: r['vts'])
     armed = fired = None
-    for w in out:
-        if w[2] > 1.13:
-            if not armed or w[2] > armed[2]: armed = w
-        elif armed and w[2] <= 1.0: fired = (armed, w); armed = None
-    return out, armed, fired
-LIQ_ROWS = liq; CTA_ROWS = cdr
-def asof(rs, dt):
-    v = None
-    for x in rs:
-        if x['dt'] <= dt: v = x
-        else: break
-    return v
-def calls(n):
-    r = now_at(n); f3 = lambda v: f'{v:.3f}'
-    v = []
-    def add(label, href, cls, txt): v.append({'label': label, 'href': href, 'cls': cls, 'txt': txt})
-    add('Zweig thrust', '#t-zbt', *(('ok', 'Thrust fired ' + r['zbtFired']) if r['zbtFired'] else ('warn', f"Armed · {r['zbtLeft']} sessions left") if (r['zbtLeft'] or 0) > 0 else ('', 'No thrust')))
-    add('Whaley ADT', '#t-wadt', *(('ok', 'Thrust') if r['w5'] > 0.7366 else ('ok', 'Capitulation (contrarian, 6–12M)') if r['w5'] < 0.1905 else ('', 'Needs +' + f3(0.7366 - r['w5']) + ' to thrust')))
-    add('Whaley UDT', '#t-wudt', *(('ok', 'Thrust') if r['wu5'] > 0.7788 else ('ok', 'Capitulation (contrarian, 6–12M)') if r['wu5'] < 0.1641 else ('', 'Needs +' + f3(0.7788 - r['wu5']) + ' to thrust')))
-    add('Deemer', '#t-bam', *(('ok', 'Breakaway') if r['bam'] >= 1.97 else ('', 'Below 1.97')))
-    add('Lowry 90%', '#t-upv', *(('ok', '90% up after 90% down') if r['upv'] >= 90 and r['dn90'] else ('bad', f"90% down day {r['dn90']}; no 90% up day yet") if r['dn90'] else ('ok', '90% up day') if r['upv'] >= 90 else ('', 'No 90% day')))
-    add('McClellan osc.', '#t-ramo', *(('ok', 'Thrust (−50 → +50)') if r['ramo'] > 50 and r['ramoMin10'] < -50 else ('ok', 'Strong') if r['ramo'] > 50 else ('warn', 'Oversold (weak, bounce-prone)') if r['ramo'] < -50 else ('', 'Positive' if r['ramo'] > 0 else 'Negative')))
-    add('Summation', '#t-rasi', *(('bad', f"+500 failure: rally topped at {r['rasiPk']:+.0f} and rolled over") if r['rasiFail'] else ('ok', 'Above +500') if r['rasi'] > 500 else ('warn', 'Below −500 (washed out)') if r['rasi'] < -500 else ('', 'Rising, below +500' if r['rasi10'] > 0 else 'Falling')))
-    add('VIX term', '#t-vix', *(('bad', 'Backwardation') if r['vts'] >= 1 else ('warn', 'Near flat') if r['vts'] > 0.95 else ('ok', 'Contango')))
-    add('Momentum', '#d-roc', *(('ok', 'Momentum improving') if (r['roc2'] or 0) > 0 else ('bad', 'Momentum decelerating')))
-    add('Breadth accel.', '#d-bracc', *(('ok', 'Breadth accelerating') if r['rasiAcc'] > 0 else ('bad', 'Breadth decelerating')))
-    add('Participation', '#d-ew', *(('ok', 'Broadening') if (r['ew63'] or 0) > 0 and r['rasiS'] > r['rasiL'] else ('warn', 'Equal-weight leading, small/mid lagging') if (r['ew63'] or 0) > 0 else ('bad', 'Megacaps carrying')))
-    wk, armed, fired = weekly_upto(n)
-    add('VIX weekly', '#t-vtw', *(('ok', 'Spike unwound this week') if fired and fired[1] == wk[-1] else ('warn', f'Spiked to {armed[2]:.2f}; fires at ≤ 1.00') if armed else ('', 'No spike above 1.13')))
-    lq = asof(LIQ_ROWS, r['dt'])
-    if lq and lq.get('chg13') is not None: add('Liquidity', '#d-liq', *(('ok', 'Fed liquidity expanding') if lq['chg13'] > 0 else ('bad', 'Fed liquidity draining')))
-    ct = asof(CTA_ROWS, r['dt'])
-    if ct: add('CTA positioning', '#t-cta', *(('ok', 'Extreme short (contrarian bullish)') if ct['expo'] <= -4 else ('', 'Net short' if ct['expo'] < 0 else 'Net long')))
-    return r, v
-def tally(v):
-    t = {k: sum(1 for x in v if x['cls'] == c) for k, c in (('b', 'ok'), ('w', 'warn'), ('z', ''), ('r', 'bad'))}; t['net'] = t['b'] - t['r']; return t
-def verdict(t):
-    n = t['net']
-    return ('Internals lean bullish', 'ok') if n >= 3 else ('Internals lean bearish', 'bad') if n <= -3 else \
-           ('Internals are mixed, tilting bullish', 'warn') if n > 0 else ('Internals are mixed, tilting bearish', 'warn') if n < 0 else ('Internals are split', 'warn')
-WORD = {'ok': '▲ Bullish', 'warn': '◆ Setup', '': '· Neutral', 'bad': '▼ Bearish'}
-rN, vN = calls(N); _, vP = calls(N - 1)
-prev = {x['label']: x['cls'] for x in vP}
-flips = [{'label': x['label'], 'href': x['href'], 'from': prev[x['label']], 'to': x['cls']} for x in vN if x['label'] in prev and prev[x['label']] != x['cls']]
-for x in vN:
-    x['was'] = prev.get(x['label'], x['cls'])
-hist = []
-for n in range(max(300, N - 119), N + 1):
-    _, v = calls(n); t = tally(v); hist.append({'dt': rows[n - 1]['dt'], **{k: t[k] for k in ('b', 'w', 'z', 'r', 'net')}})
-tN = tally(vN); vt, tone = verdict(tN)
+    for week in weeks:
+        if week['v'] > VIX_SPIKE:
+            if not armed or week['v'] > armed['v']:
+                armed = week
+        elif armed and week['v'] <= VIX_UNWOUND:
+            fired = (armed, week)
+            armed = None
+    return weeks[-1], armed, fired
 
-# next triggers: how close each signal is to firing
-def clamp(x): return max(0.0, min(1.0, x))
-TR = []
-def trig(label, href, d, status, text, prox): TR.append({'label': label, 'href': href, 'dir': d, 'status': status, 'text': text, 'prox': round(clamp(prox), 3)})
-r = rN; i = N - 1
-def sess_after(dt, k):
-    j = IDX[dt] + k
-    return rows[j]['dt'] if j < N else f'{j - (N - 1)} sessions from now'
-if r['zbtFired']: trig('Zweig breadth thrust', '#t-zbt', '▲', 'fired', f"Fired {r['zbtFired']}", 1)
-elif (r['zbtLeft'] or 0) > 0: trig('Zweig breadth thrust', '#t-zbt', '▲', 'armed', f"Armed since the {r['zbtLowDate']} washout: needs A/(A+D) to average {r['zbtNeed']:.3f} for the next {r['zbtLeft']} sessions (EMA {r['zbt']:.3f}, fires above 0.615)", (r['zbt'] - 0.40) / 0.215)
-else: trig('Zweig breadth thrust', '#t-zbt', '▲', 'watch' if r['zbt'] < 0.47 else 'far', f"EMA {r['zbt']:.3f}: a drop below 0.40 arms it for 10 sessions", 1 - (r['zbt'] - 0.40) / 0.2)
-lowry_up = next((s for s in sigs if s['code'] == 'LOWRY-UP' and r['dn90'] and s['dt'] >= r['dn90']), None)
-if lowry_up: trig('Lowry 90% up day', '#t-upv', '▲', 'fired', f"Fired {lowry_up['dt']} after the {r['dn90']} 90% down day", 1)
-elif r['dn90']:
-    left = IDX[r['dn90']] + 20 - i
-    trig('Lowry 90% up day', '#t-upv', '▲', 'armed', f"90% down day on {r['dn90']}: needs a 90% up day within {left} more sessions (today {r['upv']:.1f}% up-volume)", r['upv'] / 90)
-else: trig('Lowry 90% up day', '#t-upv', '▲', 'far', 'No 90% down day in the last 20 sessions, so not in play', 0)
-if r['rasiLo'] and r['rasi'] < 500:
-    trig('RASI +500 confirmation', '#t-rasi', '▲', 'armed', f"Washed out below −500 on {r['rasiLo']}: {500 - r['rasi']:.0f} points below +500 (RASI {r['rasi']:+.0f}, {r['rasi10']:+.0f} in 10 days)", (r['rasi'] + 500) / 1000)
-    if r['rasiFail']: trig('RASI +500 failure', '#t-rasi', '▼', 'fired', f"Failed: the rally topped at {r['rasiPk']:+.0f} and RASI is {r['rasi']:+.0f}", 1)
-    elif r['rasiPk'] is not None and r['rasiPk'] >= 0:
-        lvl = r['rasiPk'] - 150; trig('RASI +500 failure', '#t-rasi', '▼', 'watch', f"Rally peaked at {r['rasiPk']:+.0f}; fails if RASI drops below {lvl:+.0f} (now {r['rasi']:+.0f})", 1 - (r['rasi'] - lvl) / 300)
-else: trig('RASI +500 confirmation', '#t-rasi', '▲', 'far' if r['rasi'] < 300 else 'watch', f"RASI {r['rasi']:+.0f}; needs a dip below −500 first, then a cross above +500", 0.1)
-mm = r['ramoMin10'] < -50
-trig('McClellan thrust', '#t-ramo', '▲', 'armed' if mm else 'far', f"Oscillator {r['ramo']:+.0f}" + (f"; was below −50 in the last 10 sessions, thrust on a close above +50" if mm else "; needs a dip below −50, then +50 within 10 sessions"), (r['ramo'] + 50) / 100 if mm else 0.05)
-trig('Whaley ADT thrust', '#t-wadt', '▲', 'watch' if r['w5'] > 0.62 else 'far', f"5-day advance share {r['w5']:.3f}; thrust above 0.7366", (r['w5'] - 0.5) / 0.2366)
-trig('Deemer breakaway', '#t-bam', '▲', 'watch' if r['bam'] > 1.5 else 'far', f"10-day advances ÷ declines {r['bam']:.2f}; fires at 1.97", (r['bam'] - 1) / 0.97)
-trig('VIX backwardation (Zee exit)', '#t-vix', '▼', 'fired' if r['vts'] >= 1 else 'watch' if r['vts'] > 0.95 else 'far', f"VIX/VIX3M {r['vts']:.4f}; risk-off at 1.0000 or above", (r['vts'] - 0.85) / 0.15)
-wk, armed, fired = weekly_upto(N)
-if fired and fired[1] == wk[-1]: trig('VIX/VIX3M spike unwinds', '#t-vtw', '▲', 'fired', f"Fired this week: peak {fired[0][2]:.2f} ({fired[0][1]}) back to {fired[1][2]:.4f}. Confirmed once the week's last session closes at or below 1.00", 1)
-elif armed: trig('VIX/VIX3M spike unwinds', '#t-vtw', '▲', 'armed', f"Spiked to {armed[2]:.2f} ({armed[1]}); fires on a weekly close at or below 1.00 (now {wk[-1][2]:.4f})", 1 - (wk[-1][2] - 1) / 0.2)
-else: trig('VIX/VIX3M spike unwinds', '#t-vtw', '▲', 'far', f"No weekly close above 1.13 to unwind (now {wk[-1][2]:.2f})", 0)
-ld = DT['rows'][-1]; ce = cdr[-1]['expo']
-if ld.get('rearmDt') is None: trig('Carson CTA dot', '#t-cta', '▲', 'fired' if IDX.get(ld['dt'], 0) >= N - 21 else 'far', f"Last dot {ld['dt']}; re-arms once exposure is back above +10% (now {ce:+.1f}%)", 1 if IDX.get(ld['dt'], 0) >= N - 21 else 0)
-else: trig('Carson CTA dot', '#t-cta', '▲', 'watch' if ce < 5 else 'far', f"Exposure {ce:+.1f}%; a dot prints when it crosses down to −4% or below, 20+ sessions after the last dot", 1 - (ce + 4) / 30)
-for key, nm, code in (('pxlk', 'XLK oversold', 'XLK-OS'), ('psmh', 'SMH oversold', 'SMH-OS')):
-    p = r[key]; last = next((s for s in reversed(sigs) if s['code'] == code), None)
-    since_pos = next((k for k in range(N - 1, -1, -1) if rows[k][key] is not None and rows[k][key] > 0), None)
-    if last and since_pos is not None and IDX.get(last['dt'], -1) > since_pos:
-        trig(nm + ' (PPO 21,34)', '#lab', '▲', 'fired', f"Fired {last['dt']}; PPO now {p:.2f}, re-arms once back above 0", 1 if IDX[last['dt']] >= N - 10 else 0.6)
-    else: trig(nm + ' (PPO 21,34)', '#lab', '▲', 'watch' if p < -1 else 'far', f"PPO {p:.2f}; oversold at −2.50 or below", (2 - p) / 4.5)
-import re
-def nice_dates(t, ref=rN['dt'][:4]):
-    def f(m):
-        d = D.date.fromisoformat(m.group(0)); return d.strftime('%b %-d') + ('' if str(d.year) == ref else d.strftime(', %Y'))
-    return re.sub(r'\d{4}-\d{2}-\d{2}', f, t)
-for t in TR: t['text'] = nice_dates(t['text'])
-for x in vN: x['txt'] = nice_dates(x['txt'])
-ORDER = {'fired': 0, 'armed': 1, 'watch': 2, 'far': 3}
-TR.sort(key=lambda t: (ORDER[t['status']], -t['prox']))
-digest = {'dt': rN['dt'], 'verdict': vt, 'tone': tone, **{k: tN[k] for k in ('b', 'w', 'z', 'r', 'net')}, 'votes': vN, 'flips': flips, 'history': hist, 'triggers': TR}
-json.dump({'rows': [digest], 'meta': {'note': 'One row: the latest gauge calls, flips vs the prior session, the last 120 sessions of vote tallies, and how close each signal is to firing.'}},
-          open(os.path.join(OUT, 'digest.json'), 'w'), ensure_ascii=False)
-REPORT['verdict'] = f"{vt} ({tN['b']} bullish · {tN['w']} setup · {tN['z']} neutral · {tN['r']} bearish)"
-REPORT['flips'] = [f"{f['label']}: {WORD[f['from']]} → {WORD[f['to']]}" for f in flips]
-REPORT['closest_triggers'] = [f"{t['dir']} {t['label']}: {t['text']}" for t in sorted([t for t in TR if t['status'] in ('armed', 'watch')], key=lambda t: -t['prox'])][:3]
 
-REPORT['latest'] = {k: rows[-1][k] for k in ('dt', 'spx', 'zbt', 'rasi', 'vts')}
-REPORT['cta_now'] = CN['rows'][0]
-json.dump(REPORT, open(os.path.join(OUT, 'report.json'), 'w'), indent=1, ensure_ascii=False)
-print(json.dumps(REPORT, indent=1, ensure_ascii=False)[:6000])
+def as_of(dated_rows, date):
+    found = None
+    for r in dated_rows:
+        if r['dt'] > date:
+            break
+        found = r
+    return found
+
+
+# Each gauge returns (class, text). Classes: ok = bullish, warn = setup, '' = neutral, bad = bearish.
+def zweig_gauge(r):
+    if r['zbtFired']:
+        return 'ok', 'Thrust fired ' + r['zbtFired']
+    if r['zbtLeft'] > 0:
+        return 'warn', f"Armed · {r['zbtLeft']} sessions left"
+    return '', 'No thrust'
+
+
+def whaley_gauge(value, thrust, capitulation):
+    if value > thrust:
+        return 'ok', 'Thrust'
+    if value < capitulation:
+        return 'ok', 'Capitulation (contrarian, 6–12M)'
+    return '', f'Needs +{thrust - value:.3f} to thrust'
+
+
+def lowry_gauge(r):
+    if r['upv'] >= 90 and r['dn90']:
+        return 'ok', '90% up after 90% down'
+    if r['dn90']:
+        return 'bad', f"90% down day {r['dn90']}; no 90% up day yet"
+    if r['upv'] >= 90:
+        return 'ok', '90% up day'
+    return '', 'No 90% day'
+
+
+def oscillator_gauge(r):
+    if r['ramo'] > 50:
+        return 'ok', 'Thrust (−50 → +50)' if r['ramoMin10'] < -50 else 'Strong'
+    if r['ramo'] < -50:
+        return 'warn', 'Oversold (weak, bounce-prone)'
+    return '', 'Positive' if r['ramo'] > 0 else 'Negative'
+
+
+def summation_gauge(r):
+    if r['rasiFail']:
+        return 'bad', f"+500 failure: rally topped at {r['rasiPk']:+.0f} and rolled over"
+    if r['rasi'] > 500:
+        return 'ok', 'Above +500'
+    if r['rasi'] < -500:
+        return 'warn', 'Below −500 (washed out)'
+    return '', 'Rising, below +500' if r['rasi10'] > 0 else 'Falling'
+
+
+def vix_gauge(r):
+    if r['vts'] >= 1:
+        return 'bad', 'Backwardation'
+    return ('warn', 'Near flat') if r['vts'] > 0.95 else ('ok', 'Contango')
+
+
+def participation_gauge(r):
+    if (r['ew63'] or 0) <= 0:
+        return 'bad', 'Megacaps carrying'
+    if r['rasiS'] > r['rasiL']:
+        return 'ok', 'Broadening'
+    return 'warn', 'Equal-weight leading, small/mid lagging'
+
+
+def weekly_vix_gauge(week, armed, fired):
+    if fired and fired[1] == week:
+        return 'ok', 'Spike unwound this week'
+    if armed:
+        return 'warn', f"Spiked to {armed['v']:.2f}; fires at ≤ 1.00"
+    return '', 'No spike above 1.13'
+
+
+def cta_gauge(exposure):
+    if exposure <= DOT_LEVEL:
+        return 'ok', 'Extreme short (contrarian bullish)'
+    return '', 'Net short' if exposure < 0 else 'Net long'
+
+
+def gauge_calls(rows, n, liquidity, cta_daily):
+    """Every gauge's call as of session n (1-based)."""
+    r = readings(rows, n)
+    calls = [
+        ('Zweig thrust', '#t-zbt', zweig_gauge(r)),
+        ('Whaley ADT', '#t-wadt', whaley_gauge(r['w5'], ADT_THRUST, ADT_CAPITULATION)),
+        ('Whaley UDT', '#t-wudt', whaley_gauge(r['wu5'], UDT_THRUST, UDT_CAPITULATION)),
+        ('Deemer', '#t-bam', ('ok', 'Breakaway') if r['bam'] >= DEEMER else ('', 'Below 1.97')),
+        ('Lowry 90%', '#t-upv', lowry_gauge(r)),
+        ('McClellan osc.', '#t-ramo', oscillator_gauge(r)),
+        ('Summation', '#t-rasi', summation_gauge(r)),
+        ('VIX term', '#t-vix', vix_gauge(r)),
+        ('Momentum', '#d-roc',
+         ('ok', 'Momentum improving') if (r['roc2'] or 0) > 0 else ('bad', 'Momentum decelerating')),
+        ('Breadth accel.', '#d-bracc',
+         ('ok', 'Breadth accelerating') if r['rasiAcc'] > 0 else ('bad', 'Breadth decelerating')),
+        ('Participation', '#d-ew', participation_gauge(r)),
+        ('VIX weekly', '#t-vtw', weekly_vix_gauge(*weekly_vix_state(rows[:n]))),
+    ]
+    liq = as_of(liquidity, r['dt'])
+    if liq and liq.get('chg13') is not None:
+        calls.append(('Liquidity', '#d-liq', ('ok', 'Fed liquidity expanding') if liq['chg13'] > 0
+                      else ('bad', 'Fed liquidity draining')))
+    cta = as_of(cta_daily, r['dt'])
+    if cta:
+        calls.append(('CTA positioning', '#t-cta', cta_gauge(cta['expo'])))
+    return [{'label': label, 'href': href, 'cls': cls, 'txt': text} for label, href, (cls, text) in calls]
+
+
+def tally(calls):
+    counts = {key: sum(c['cls'] == cls for c in calls) for key, cls in TALLY}
+    counts['net'] = counts['b'] - counts['r']
+    return counts
+
+
+def verdict(net):
+    if net >= 3:
+        return 'Internals lean bullish', 'ok'
+    if net <= -3:
+        return 'Internals lean bearish', 'bad'
+    if net > 0:
+        return 'Internals are mixed, tilting bullish', 'warn'
+    if net < 0:
+        return 'Internals are mixed, tilting bearish', 'warn'
+    return 'Internals are split', 'warn'
+
+
+# Each trigger function returns (status, text, closeness from 0 to 1).
+def zweig_trigger(r):
+    if r['zbtFired']:
+        return 'fired', f"Fired {r['zbtFired']}", 1
+    if r['zbtLeft'] > 0:
+        return ('armed', f"Armed since the {r['zbtLowDate']} washout: needs A/(A+D) to average {r['zbtNeed']:.3f} for "
+                f"the next {r['zbtLeft']} sessions (EMA {r['zbt']:.3f}, fires above 0.615)", (r['zbt'] - 0.40) / 0.215)
+    return ('watch' if r['zbt'] < 0.47 else 'far',
+            f"EMA {r['zbt']:.3f}: a drop below 0.40 arms it for 10 sessions", 1 - (r['zbt'] - 0.40) / 0.2)
+
+
+def lowry_trigger(r, signals, index_of, today):
+    if not r['dn90']:
+        return 'far', 'No 90% down day in the last 20 sessions, so not in play', 0
+    fired = next((s for s in signals if s['code'] == 'LOWRY-UP' and s['dt'] >= r['dn90']), None)
+    if fired:
+        return 'fired', f"Fired {fired['dt']} after the {r['dn90']} 90% down day", 1
+    left = index_of[r['dn90']] + 20 - today
+    return ('armed', f"90% down day on {r['dn90']}: needs a 90% up day within {left} more sessions "
+            f"(today {r['upv']:.1f}% up-volume)", r['upv'] / 90)
+
+
+def rasi_washed_out(r):
+    return r['rasiLo'] and r['rasi'] < 500
+
+
+def rasi_confirmation_trigger(r):
+    if rasi_washed_out(r):
+        return ('armed', f"Washed out below −500 on {r['rasiLo']}: {500 - r['rasi']:.0f} points below +500 "
+                f"(RASI {r['rasi']:+.0f}, {r['rasi10']:+.0f} in 10 days)", (r['rasi'] + 500) / 1000)
+    return ('far' if r['rasi'] < 300 else 'watch',
+            f"RASI {r['rasi']:+.0f}; needs a dip below −500 first, then a cross above +500", 0.1)
+
+
+def rasi_failure_trigger(r):
+    if r['rasiFail']:
+        return 'fired', f"Failed: the rally topped at {r['rasiPk']:+.0f} and RASI is {r['rasi']:+.0f}", 1
+    level = r['rasiPk'] - 150
+    return ('watch', f"Rally peaked at {r['rasiPk']:+.0f}; fails if RASI drops below {level:+.0f} "
+            f"(now {r['rasi']:+.0f})", 1 - (r['rasi'] - level) / 300)
+
+
+def mcclellan_trigger(r):
+    if r['ramoMin10'] < -50:
+        return ('armed', f"Oscillator {r['ramo']:+.0f}; was below −50 in the last 10 sessions, "
+                'thrust on a close above +50', (r['ramo'] + 50) / 100)
+    return 'far', f"Oscillator {r['ramo']:+.0f}; needs a dip below −50, then +50 within 10 sessions", 0.05
+
+
+def vix_trigger(r):
+    status = 'fired' if r['vts'] >= 1 else 'watch' if r['vts'] > 0.95 else 'far'
+    return status, f"VIX/VIX3M {r['vts']:.4f}; risk-off at 1.0000 or above", (r['vts'] - 0.85) / 0.15
+
+
+def weekly_vix_trigger(week, armed, fired):
+    if fired and fired[1] == week:
+        spike, unwind = fired
+        return ('fired', f"Fired this week: peak {spike['v']:.2f} ({spike['dt']}) back to {unwind['v']:.4f}. "
+                "Confirmed once the week's last session closes at or below 1.00", 1)
+    if armed:
+        return ('armed', f"Spiked to {armed['v']:.2f} ({armed['dt']}); fires on a weekly close at or below 1.00 "
+                f"(now {week['v']:.4f})", 1 - (week['v'] - 1) / 0.2)
+    return 'far', f"No weekly close above 1.13 to unwind (now {week['v']:.2f})", 0
+
+
+def cta_trigger(last_dot, exposure, index_of, sessions):
+    if last_dot.get('rearmDt') is None:
+        recent = index_of.get(last_dot['dt'], 0) >= sessions - 21
+        return ('fired' if recent else 'far', f"Last dot {last_dot['dt']}; re-arms once exposure is back above +10% "
+                f'(now {exposure:+.1f}%)', 1 if recent else 0)
+    return ('watch' if exposure < 5 else 'far', f'Exposure {exposure:+.1f}%; a dot prints when it crosses down to '
+            '−4% or below, 20+ sessions after the last dot', 1 - (exposure + 4) / 30)
+
+
+def oversold_trigger(rows, key, code, signals, index_of):
+    now = rows[-1][key]
+    last = next((s for s in reversed(signals) if s['code'] == code), None)
+    last_positive = next((k for k in range(len(rows) - 1, -1, -1)
+                          if rows[k][key] is not None and rows[k][key] > 0), None)
+    if last and last_positive is not None and index_of.get(last['dt'], -1) > last_positive:
+        recent = index_of[last['dt']] >= len(rows) - 10
+        return ('fired', f"Fired {last['dt']}; PPO now {now:.2f}, re-arms once back above 0",
+                1 if recent else 0.6)
+    return 'watch' if now < -1 else 'far', f'PPO {now:.2f}; oversold at −2.50 or below', (2 - now) / 4.5
+
+
+def next_triggers(rows, signals, index_of, last_dot, exposure):
+    """How close each signal is to firing: fired first, then armed, watch and far."""
+    r = readings(rows, len(rows))
+    triggers = [
+        ('Zweig breadth thrust', '#t-zbt', '▲', zweig_trigger(r)),
+        ('Lowry 90% up day', '#t-upv', '▲', lowry_trigger(r, signals, index_of, len(rows) - 1)),
+        ('RASI +500 confirmation', '#t-rasi', '▲', rasi_confirmation_trigger(r))]
+    if rasi_washed_out(r) and r['rasiPk'] >= 0:
+        triggers.append(('RASI +500 failure', '#t-rasi', '▼', rasi_failure_trigger(r)))
+    triggers += [
+        ('McClellan thrust', '#t-ramo', '▲', mcclellan_trigger(r)),
+        ('Whaley ADT thrust', '#t-wadt', '▲',
+         ('watch' if r['w5'] > 0.62 else 'far', f"5-day advance share {r['w5']:.3f}; thrust above 0.7366",
+          (r['w5'] - 0.5) / 0.2366)),
+        ('Deemer breakaway', '#t-bam', '▲',
+         ('watch' if r['bam'] > 1.5 else 'far', f"10-day advances ÷ declines {r['bam']:.2f}; fires at 1.97",
+          (r['bam'] - 1) / 0.97)),
+        ('VIX backwardation (Zee exit)', '#t-vix', '▼', vix_trigger(r)),
+        ('VIX/VIX3M spike unwinds', '#t-vtw', '▲', weekly_vix_trigger(*weekly_vix_state(rows))),
+        ('Carson CTA dot', '#t-cta', '▲', cta_trigger(last_dot, exposure, index_of, len(rows))),
+        ('XLK oversold (PPO 21,34)', '#lab', '▲', oversold_trigger(rows, 'pxlk', 'XLK-OS', signals, index_of)),
+        ('SMH oversold (PPO 21,34)', '#lab', '▲', oversold_trigger(rows, 'psmh', 'SMH-OS', signals, index_of))]
+    year = r['dt'][:4]
+    out = [{'label': label, 'href': href, 'dir': direction, 'status': status, 'text': short_dates(text, year),
+            'prox': round(max(0.0, min(1.0, closeness)), 3)}
+           for label, href, direction, (status, text, closeness) in triggers]
+    status_order = ['fired', 'armed', 'watch', 'far']
+    return sorted(out, key=lambda t: (status_order.index(t['status']), -t['prox']))
+
+
+def short_dates(text, current_year):
+    """Turn 2026-11-29 into 'Nov 29', adding the year when it is not the current one."""
+    def shorten(match):
+        d = dt.date.fromisoformat(match.group(0))
+        return d.strftime('%b %-d') + ('' if str(d.year) == current_year else d.strftime(', %Y'))
+    return re.sub(r'\d{4}-\d{2}-\d{2}', shorten, text)
+
+
+def build_digest(rows, signals, index_of, dots, cta_daily, liquidity):
+    n = len(rows)
+    votes = gauge_calls(rows, n, liquidity, cta_daily)
+    before = {c['label']: c['cls'] for c in gauge_calls(rows, n - 1, liquidity, cta_daily)}
+    flips = [{'label': c['label'], 'href': c['href'], 'from': before[c['label']], 'to': c['cls']}
+             for c in votes if c['label'] in before and before[c['label']] != c['cls']]
+    for c in votes:
+        c['was'] = before.get(c['label'], c['cls'])
+        c['txt'] = short_dates(c['txt'], rows[-1]['dt'][:4])
+    history = [{'dt': rows[m - 1]['dt'], **tally(gauge_calls(rows, m, liquidity, cta_daily))}
+               for m in range(max(300, n - 119), n + 1)]
+    counts = tally(votes)
+    headline, tone = verdict(counts['net'])
+    return {'dt': rows[-1]['dt'], 'verdict': headline, 'tone': tone, **counts, 'votes': votes, 'flips': flips,
+            'history': history, 'triggers': next_triggers(rows, signals, index_of, dots[-1], cta_daily[-1]['expo'])}
+
+
+# ---------------------------------------------------------------- main
+def main():
+    data_dir, pull_path, out_dir = sys.argv[1:4]
+    check = '--check' in sys.argv
+    os.makedirs(out_dir, exist_ok=True)
+    report = {'notes': []}
+
+    def update_rows(name, rebuild):
+        """Replace the rows of one dataset file with rebuild(stored rows), keeping its other fields."""
+        dataset = load(data_dir, name)
+        dataset['rows'] = rebuild(dataset['rows'])
+        save(out_dir, name, dataset)
+        return dataset['rows']
+
+    columns, rows = load_daily(data_dir)
+    with open(pull_path) as f:
+        pull = json.load(f)
+    pulled = pulled_sessions(pull)
+    last_stored = rows[-1]['dt']
+    if last_stored not in {r['dt'] for r in pulled}:
+        sys.exit(f"ERROR: last stored session {last_stored} is not in the Yahoo pull "
+                 f"({pulled[0]['dt']}..{pulled[-1]['dt']}).")
+
+    if check:
+        report['check'], report['check_last'] = check_daily(columns, rows, pulled)
+    first_new = len(rows) - 1   # recompute the last stored session, append everything after it
+    new_rows = rebuild_from(first_new, rows, pulled)
+    rows = rows[:first_new] + new_rows
+    index_of = {r['dt']: i for i, r in enumerate(rows)}
+    spx = [r['spx'] for r in rows]
+    save_daily(out_dir, columns, rows)
+    report['sessions_added'] = [r['dt'] for r in new_rows[1:]]
+    report['last_session'] = rows[-1]['dt']
+    report['stocks'] = pull['stocks']
+    report['failed_tickers'] = len(pull['failed'])
+    if pull['stocks'] < MIN_STOCKS:
+        report['notes'].append(f"Only {pull['stocks']} stocks downloaded; breadth for new sessions is thin.")
+
+    stored_signals = load(data_dir, 'signals_full.json')
+    signals, report['new_signals'] = update_signals(stored_signals['rows'], rows, index_of, first_new)
+    stored_signals['rows'] = signals
+    save(out_dir, 'signals_full.json', stored_signals)
+    update_rows('sigstats_full.json', lambda stored: update_signal_stats(stored, signals, spx))
+
+    vix_days = [i for i, r in enumerate(rows) if r['vix'] and r['v3']]
+    update_rows('vixrule.json', lambda stored: [{**stored[0], **backtest_vix_rule(rows, vix_days[0])}])
+    update_rows('vixeps.json', lambda stored: vix_episodes(rows, vix_days))
+
+    cta_file = load(data_dir, 'cta_daily.json')
+    if check:
+        report['check_cta'] = check_cta(cta_file['rows'], pull['ctaDates'], pull['cta'])
+    cta_daily, cta_now = update_cta_daily(cta_file['rows'], pull['ctaDates'], pull['cta'])
+    cta_file['rows'] = cta_daily
+    save(out_dir, 'cta_daily.json', cta_file)
+    update_rows('cta_now.json', lambda stored: [cta_now])
+    dots_file = load(data_dir, 'cta_dots.json')
+    dots = dots_file['rows']
+    for date in update_cta_dots(dots, cta_daily, rows, index_of):
+        report['new_signals'].append(f'● Carson CTA extreme-short dot · {date}')
+    save(out_dir, 'cta_dots.json', dots_file)
+    update_rows('cta_stats.json', lambda stored: update_cta_stats(stored, dots, rows))
+
+    liquidity = liquidity_rows(pull['fred'])
+    if check:
+        old = {r['dt']: r for r in load(data_dir, 'liq.json')['rows']}
+        report['check_liq'] = [(r['dt'], r['netliq'], old[r['dt']]['netliq'], r['hy'], old[r['dt']]['hy'])
+                               for r in liquidity[-4:] if r['dt'] in old]
+    update_rows('liq.json', lambda stored: liquidity)
+
+    digest = build_digest(rows, signals, index_of, dots, cta_daily, liquidity)
+    note = ('One row: the latest gauge calls, flips vs the prior session, the last 120 sessions of vote tallies, '
+            'and how close each signal is to firing.')
+    save(out_dir, 'digest.json', {'rows': [digest], 'meta': {'note': note}})
+
+    report['verdict'] = (f"{digest['verdict']} ({digest['b']} bullish · {digest['w']} setup · "
+                         f"{digest['z']} neutral · {digest['r']} bearish)")
+    report['flips'] = [f"{f['label']}: {WORDS[f['from']]} → {WORDS[f['to']]}" for f in digest['flips']]
+    pending = [t for t in digest['triggers'] if t['status'] in ('armed', 'watch')]
+    pending.sort(key=lambda t: -t['prox'])
+    report['closest_triggers'] = [f"{t['dir']} {t['label']}: {t['text']}" for t in pending[:3]]
+    report['latest'] = {k: rows[-1][k] for k in ('dt', 'spx', 'zbt', 'rasi', 'vts')}
+    report['cta_now'] = cta_now
+    save(out_dir, 'report.json', report, indent=1)
+    print(json.dumps(report, indent=1, ensure_ascii=False)[:6000])
+
+
+if __name__ == '__main__':
+    main()

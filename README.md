@@ -1,34 +1,36 @@
 # Breadth thrust dashboard
 
-A daily market-internals dashboard for the S&P 1500. It rebuilds the classic breadth-thrust and stress signals from raw daily bars, keeps a 50-year track record for each one, and sums every gauge into one bullish/bearish reading.
+The data pipeline behind a daily market-internals dashboard for the S&P 1500. It computes the classic breadth-thrust and stress signals from daily bars, keeps their track record since 1974, and nets the gauges into one bullish/bearish reading. The dashboard page and the stored history are not in this repo.
 
 ## What it computes
 
 | Group | Signals |
 |---|---|
-| Breadth thrusts | Zweig breadth thrust; Whaley ADT/UDT/SPT thrusts and capitulations; Deemer breakaway momentum; Lowry 90% days |
+| Breadth thrusts | Zweig breadth thrust; Whaley ADT/UDT/SPT thrusts and ADT/UDT capitulations; Deemer breakaway momentum; Lowry 90% days |
 | McClellan | Ratio-adjusted oscillator and Summation Index (RASI), +500 confirmations and failures; large-cap vs mid/small RASI |
 | Warnings | Hindenburg Omen clusters; index at a 52-week high on narrow leadership; small/mid breadth breaking under a new high |
 | Volatility | VIX/VIX3M backwardation (daily); weekly spike-and-unwind bottom signal; a backtest of the "exit on backwardation" rule |
 | Druckenmiller lens | Second-derivative momentum, equal- vs cap-weight (RSP/SPY), Fed net liquidity (WALCL − TGA − RRP) and HY spreads (FRED) |
-| Positioning | A replica of Carson's Global CTA Trend Model, calibrated to his published signals. See [carson-cta-replica](../../../carson-cta-replica). |
+| Positioning | A replica of Carson's Global CTA Trend Model, calibrated to his published signal dates. See [carson-cta-replica](../../../carson-cta-replica). |
 
 ## How it runs
 
 ```
 browser (signed-out public endpoints)            Python                                 dashboard
-A_fred_tickers.js  FRED series + index members ─┐
+A_fred_tickers.js  FRED series,                 ─┐
+                   index members (Wikipedia)     │
 B_yahoo.js         ~1,500 stocks + 15 indexes   ─┴─> extract.py -> update.py -> dataset files -> page
                    -> daily breadth counts           (incremental: recomputes the last
                                                       stored session, appends new ones)
 ```
 
-- **Incremental and reproducible.** `update.py` never rewrites history before the last stored session. Re-running it on the same pull gives byte-identical output.
-- **Built-in validation.** `--check` recomputes the last 30 stored sessions and reports how far they drift. The last run: breadth within rounding, RASI ±5, CTA exposure within 0.05 points on average.
-- **Fail-safe.** `refresh.sh` stops before publishing if fewer than 1,400 of the ~1,500 stocks download.
-- **One-off rebuilds go in their own script.** `cta_rebuild.py` rebuilt the CTA signal history after the 2026-11-29 rule change, and first checked that it reproduces the stored exposure series.
+- **Incremental.** `update.py` never changes daily breadth or CTA rows before the last stored session. Forward returns, statistics, VIX episodes, the weekly VIX signal and the liquidity table are recalculated on each run.
+- **Repeatable.** The same starting files and the same pull give byte-identical output. Running a pull again on files it has already updated can move the last row by one rounding step.
+- **Drift check.** `update.py --check` recomputes the last 30 stored sessions and reports how far they drift. The last run: breadth within rounding, RASI ±5, CTA exposure within 0.05 points on average.
+- **Minimum download.** `refresh.sh` stops before writing any dataset files if fewer than 1,400 of the ~1,500 stocks download.
+- **One-off rebuilds go in their own script.** `cta_rebuild.py` rebuilt the CTA signal history after the 2026-11-29 rule change. It also reports how closely it reproduces the stored exposure series. The CTA model itself is in `common.py`, which both scripts use.
 
-See [docs/REFRESH.md](docs/REFRESH.md) for the refresh steps.
+The Python scripts use only the standard library. See [docs/REFRESH.md](docs/REFRESH.md) for the refresh steps.
 
 ## Track record (S&P 500 price return after each signal, 1974–2026)
 
