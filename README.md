@@ -1,6 +1,6 @@
 # Breadth thrust dashboard
 
-The data pipeline behind a daily market-internals dashboard for the S&P 1500. It computes the classic breadth-thrust and stress signals from daily bars, keeps their track record since 1974, and nets the gauges into one bullish/bearish reading. The dashboard page and the stored history are not in this repo.
+The data pipeline behind a daily market-internals dashboard for the S&P 1500. It computes the classic breadth-thrust and stress signals from daily bars, keeps their track record since 1974, and nets the gauges into one bullish/bearish reading. [Open the dashboard](https://jameskaholau.com/projects/breadth-dashboard/live/), a snapshot from December 29, 2026.
 
 ## What it computes
 

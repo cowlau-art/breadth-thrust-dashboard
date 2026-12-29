@@ -683,6 +683,12 @@ def readings(rows, n):
         zbt_need = (ZBT_HIGH - now['zbt'] * decay) / (1 - decay)
     down90 = next((rows[k]['dt'] for k in range(today, max(0, n - 20) - 1, -1)
                    if rows[k]['upv'] is not None and rows[k]['upv'] <= 10), None)
+    up90 = None
+    if down90:   # answered by one 90% up day, or two 80% up days in a row
+        for k in range(next(j for j in range(n) if rows[j]['dt'] == down90) + 1, n):
+            if rows[k]['upv'] >= 90 or (rows[k]['upv'] >= 80 and rows[k - 1]['upv'] >= 80):
+                up90 = rows[k]
+                break
     rasi10 = now['rasi'] - rows[n - 11]['rasi']
     ew63 = None
     if now['ewcw'] and rows[n - 64]['ewcw']:
@@ -690,7 +696,7 @@ def readings(rows, n):
     washout = next((k for k in range(today, max(0, n - 251) - 1, -1) if rows[k]['rasi'] < -500), None)
     rasi_peak = None if washout is None else max(r['rasi'] for r in rows[washout:n])
     return dict(now, zbtFired=zbt_fired, zbtLeft=zbt_left, zbtNeed=zbt_need,
-                zbtLowDate=None if low is None else rows[low]['dt'], dn90=down90, rasi10=rasi10,
+                zbtLowDate=None if low is None else rows[low]['dt'], dn90=down90, up90=up90, rasi10=rasi10,
                 rasiAcc=rasi10 - (rows[n - 11]['rasi'] - rows[n - 21]['rasi']), ew63=ew63,
                 ramoMin10=min(r['ramo'] for r in rows[n - 10:n]),
                 rasiLo=None if washout is None else rows[washout]['dt'], rasiPk=rasi_peak,
@@ -738,8 +744,8 @@ def whaley_gauge(value, thrust, capitulation):
 
 
 def lowry_gauge(r):
-    if r['upv'] >= 90 and r['dn90']:
-        return 'ok', '90% up after 90% down'
+    if r['up90']:
+        return 'ok', f"90% up day {r['up90']['dt']} answered the {r['dn90']} 90% down day"
     if r['dn90']:
         return 'bad', f"90% down day {r['dn90']}; no 90% up day yet"
     if r['upv'] >= 90:
@@ -857,6 +863,10 @@ def lowry_trigger(r, signals, index_of, today):
     fired = next((s for s in signals if s['code'] == 'LOWRY-UP' and s['dt'] >= r['dn90']), None)
     if fired:
         return 'fired', f"Fired {fired['dt']} after the {r['dn90']} 90% down day", 1
+    if r['up90']:   # answered, but too soon after the last Lowry signal to count as a new one
+        return ('far', f"The {r['dn90']} 90% down day was answered on {r['up90']['dt']} "
+                f"({r['up90']['upv']:.1f}% up-volume); not counted as a new signal because Lowry already "
+                "fired within 30 sessions", 0)
     left = index_of[r['dn90']] + 20 - today
     return ('armed', f"90% down day on {r['dn90']}: needs a 90% up day within {left} more sessions "
             f"(today {r['upv']:.1f}% up-volume)", r['upv'] / 90)
@@ -943,7 +953,7 @@ def next_triggers(rows, signals, index_of, last_dot, exposure):
         ('Deemer breakaway', '#t-bam', '▲',
          ('watch' if r['bam'] > 1.5 else 'far', f"10-day advances ÷ declines {r['bam']:.2f}; fires at 1.97",
           (r['bam'] - 1) / 0.97)),
-        ('VIX backwardation (Zee exit)', '#t-vix', '▼', vix_trigger(r)),
+        ('VIX backwardation (exit rule)', '#t-vix', '▼', vix_trigger(r)),
         ('VIX/VIX3M spike unwinds', '#t-vtw', '▲', weekly_vix_trigger(*weekly_vix_state(rows))),
         ('Carson CTA dot', '#t-cta', '▲', cta_trigger(last_dot, exposure, index_of, len(rows))),
         ('XLK oversold (PPO 21,34)', '#lab', '▲', oversold_trigger(rows, 'pxlk', 'XLK-OS', signals, index_of)),

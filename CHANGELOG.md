@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-29: Lowry gauge
+- The Lowry gauge now turns bullish once a 90% up day, or two 80% up days in a row, answers a 90% down day. The dashboard page already did this; the digest didn't.
+
 ## 2026-12-28: code cleanup
 - Split the scripts into named functions and moved the CTA model, which was copied in two places, to `common.py`. Dataset output is unchanged.
 - `refresh.sh` now accepts relative paths. Its log stamps times as PST (UTC−8); it used to say PT all year.
