@@ -145,7 +145,8 @@
   for (const name of CTA_MARKETS) {
     if (pull.indexes[name]) cta[name] = closesOn(allDates, pull.indexes[name], 3);
   }
-  return JSON.stringify({
+  // Also left on the page, for a refresh job that collects it in a second step.
+  return window.__OUT = JSON.stringify({
     made: new Date().toISOString(), stocks: stocks.length, failed: pull.failed,
     cols, rows, idx, ctaDates: allDates, cta,
     fred: pull.tickers.fred, members: {L: pull.tickers.L.length, S: pull.tickers.S.length},
