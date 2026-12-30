@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
+from zoneinfo import ZoneInfo
 
 FRED_SERIES = ['WALCL', 'WTREGEN', 'RRPONTSYD', 'BAMLH0A0HYM2', 'NFCI']
 MEMBER_PAGES = {'L': 'List_of_S%26P_500_companies', 'M': 'List_of_S%26P_400_companies',
@@ -30,6 +31,7 @@ COLUMNS = ['dt', 'n', 'a', 'd', 'uv', 'dv', 'nh', 'nl', 'a50', 'n50', 'a200', 'n
 SESSIONS = 400     # sessions of breadth to return
 YEAR = 252         # sessions in the new-high/new-low window
 WORKERS = 8
+NEW_YORK = ZoneInfo('America/New_York')
 USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) breadth-thrust-dashboard'
 
 
@@ -116,6 +118,12 @@ def bars(symbol, years):
     return dates, closes, quote['volume']
 
 
+def finished(dates, now):
+    """Leave out today's session until half an hour after the close, when the last prices are in."""
+    still_open = dates[-1] == now.date().isoformat() and now.time() < dt.time(16, 30)
+    return dates[:-1] if still_open else dates
+
+
 def add_stock(counts, history, group):
     """Add one stock to every session's counts. `group` is L for large caps, S for mid and small caps."""
     dates, closes, volumes = history
@@ -154,7 +162,7 @@ def main():
         missing = [name for name, history in indexes.items() if history is None]
         if missing:
             sys.exit(f'Yahoo did not answer for {", ".join(missing)}')
-        calendar = indexes['spx'][0]   # the S&P 500's sessions are the calendar
+        calendar = finished(indexes['spx'][0], dt.datetime.now(NEW_YORK))   # the S&P 500's sessions are the calendar
         counts = {date: dict.fromkeys(COLUMNS, 0) | {'dt': date} for date in calendar[-SESSIONS:]}
         jobs = [(s, 'L') for s in members['L']] + [(s, 'S') for s in small]
         failed = []

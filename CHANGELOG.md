@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-30: finished sessions only
+- `scripts/pull.py` leaves out today's session until 4:30 pm in New York. A run during market hours used to save the price of the moment as the close.
+
 ## 2026-12-29: no browser needed
 - `scripts/pull.py` downloads the members, prices and FRED series and counts the breadth in plain Python. Its output has the same shape as the browser scripts' output.
 
