@@ -1,6 +1,6 @@
 # Breadth thrust dashboard
 
-The data pipeline behind a daily market-internals dashboard for the S&P 1500. It computes the classic breadth-thrust and stress signals from daily bars, keeps their track record since 1974, and nets the gauges into one bullish/bearish reading. [Open the dashboard](https://jameskaholau.com/projects/breadth-dashboard/live/), a snapshot from December 29, 2026.
+The data pipeline behind a daily market-internals dashboard for the S&P 1500. It computes the classic breadth-thrust and stress signals from daily bars, keeps their track record since 1974, and nets the gauges into one bullish/bearish reading. [Open the dashboard](https://jameskaholau.com/projects/breadth-dashboard/live/), refreshed every Friday after the close.
 
 ## What it computes
 
@@ -23,6 +23,8 @@ B_yahoo.js         ~1,500 stocks + 15 indexes   ─┴─> extract.py -> update.
                    -> daily breadth counts           (incremental: recomputes the last
                                                       stored session, appends new ones)
 ```
+
+`pull.py` does the browser half in plain Python, for a machine that can reach the sources directly. The public dashboard's weekly refresh uses it.
 
 - **Incremental.** `update.py` never changes daily breadth or CTA rows before the last stored session. Forward returns, statistics, VIX episodes, the weekly VIX signal and the liquidity table are recalculated on each run.
 - **Repeatable.** The same starting files and the same pull give byte-identical output. Running a pull again on files it has already updated can move the last row by one rounding step.

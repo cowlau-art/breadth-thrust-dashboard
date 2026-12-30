@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026-12-29: no browser needed
+- `scripts/pull.py` downloads the members, prices and FRED series and counts the breadth in plain Python. Its output has the same shape as the browser scripts' output.
+
 ## 2026-12-29: Lowry gauge
 - The Lowry gauge now turns bullish once a 90% up day, or two 80% up days in a row, answers a 90% down day. The dashboard page already did this; the digest didn't.
 
